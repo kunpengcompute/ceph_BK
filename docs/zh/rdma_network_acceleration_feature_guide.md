@@ -173,19 +173,17 @@ RDMA网络加速特性主要使用UCX适配Ceph分布式存储开源版本主流
     wget https://download.ceph.com/tarballs/ceph-14.2.8.tar.gz --no-check-certificate
     ```
 
-2. 合入UCX patch（将`ceph-14.2.8-ucx.patch`放到当前目录下）。
+2. 合入UCX patch（将`ceph-14.2.8-ucx.patch`放到源码目录下）。
 
     ```sh
     tar -zxvf ceph-14.2.8.tar.gz
-    cd ceph-14.2.8
-    patch -p1 < ceph-14.2.8-ucx.patch
+    patch -d ceph-14.2.8 -p1 < ceph-14.2.8/ceph-14.2.8-ucx.patch
     ```
 
 3. 编译Ceph。
 
     ```sh
-    cd ..
-    tar -zcvf ceph-14.2.8.tar.bz2 ceph-14.2.8
+    tar -cjvf ceph-14.2.8.tar.bz2 ceph-14.2.8
     cp ceph-14.2.8/ceph.spec /root/rpmbuild/SPECS/
     cp ceph-14.2.8.tar.bz2 /root/rpmbuild/SOURCES/
     rpmbuild -bb /root/rpmbuild/SPECS/ceph.spec

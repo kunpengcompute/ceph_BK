@@ -119,10 +119,12 @@ The openEuler software repository does not include the `liboath-devel` package. 
 1. Download related code and patches.
 
     ```sh
-    cd /home/oath  
+    mkdir -p /home/oath
+    cd /home/oath
     wget --no-check-certificate https://gitee.com/src-openeuler/oath-toolkit/repository/archive/openEuler-21.03-20210330.zip  
-    unzip openEuler-21.03-20210330.zip    
-    cd oath-toolkit   
+    unzip openEuler-21.03-20210330.zip
+    mv oath-toolkit-openEuler-21.03-20210330 oath-toolkit
+    cd oath-toolkit
     ```
 
 2. Install dependencies.
@@ -135,13 +137,14 @@ The openEuler software repository does not include the `liboath-devel` package. 
 3. Save related files to the `/root/rpmbuild/SOURCES` directory.
 
     ```sh
-    mv /home/oath-toolkit/0001-oath-toolkit-2.6.5-lockfile.patch oath-toolkit-2.6.5.tar.gz /root/rpmbuild/SOURCES/
+    mv /home/oath/oath-toolkit/0001-oath-toolkit-2.6.5-lockfile.patch /root/rpmbuild/SOURCES/
+    mv /home/oath/oath-toolkit/oath-toolkit-2.6.5.tar.gz /root/rpmbuild/SOURCES/
     ```
 
 4. Build an RPM package.
 
     ```sh
-    cd /root/oath-toolkit
+    cd /home/oath/oath-toolkit
     rpmbuild -bb oath-toolkit.spec
     ```
 

@@ -169,19 +169,22 @@ Compile and deploy UCX open-source software packages, including compiling and ge
     wget https://download.ceph.com/tarballs/ceph-14.2.8.tar.gz --no-check-certificate
     ```
 
-2. Apply the UCX patch by placing `ceph-14.2.8-ucx.patch` in the current directory.
+2. Extract the Ceph source archive.
 
     ```sh
     tar -zxvf ceph-14.2.8.tar.gz
-    cd ceph-14.2.8
-    patch -p1 < ceph-14.2.8-ucx.patch
+    ```
+
+    Place `ceph-14.2.8-ucx.patch` in the extracted `ceph-14.2.8` directory. Apply the patch from the directory where you extracted the archive.
+
+    ```sh
+    patch -d ceph-14.2.8 -p1 < ceph-14.2.8/ceph-14.2.8-ucx.patch
     ```
 
 3. Compile Ceph.
 
     ```sh
-    cd ..
-    tar -zcvf ceph-14.2.8.tar.bz2 ceph-14.2.8
+    tar -cjvf ceph-14.2.8.tar.bz2 ceph-14.2.8
     cp ceph-14.2.8/ceph.spec /root/rpmbuild/SPECS/
     cp ceph-14.2.8.tar.bz2 /root/rpmbuild/SOURCES/
     rpmbuild -bb /root/rpmbuild/SPECS/ceph.spec
