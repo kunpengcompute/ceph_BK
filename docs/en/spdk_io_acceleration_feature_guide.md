@@ -540,7 +540,7 @@ Install the dependencies required for compiling Ceph in the compilation containe
     3. Compile the python-natsort dependency.
 
         ```sh
-        git clone https://gitee.com/src-openeuler/python-natsort.git
+        git clone -b openEuler-25.09 https://gitee.com/src-openeuler/python-natsort.git
         yum install python3-coverage python3-hypothesis python3-pytest python3-pytest-cov python3-pytest-mock -y
         cp python-natsort/* /root/rpmbuild/SOURCES/
         cp python-natsort/* /root/rpmbuild/SPECS/
@@ -628,7 +628,7 @@ Compile the SPDK module in the compilation container to replace the default SPDK
     ```sh
     cd /home
     git clone https://gitee.com/src-openeuler/selinux-policy.git
-    git checkout -b 2203sp3 origin/openEuler-22.03-LTS-SP3
+    git -C selinux-policy checkout -b 2203sp3 origin/openEuler-22.03-LTS-SP3
     cp -r selinux-policy/* /root/rpmbuild/SOURCES/
     cp selinux-policy/selinux-policy.spec /root/rpmbuild/SPECS/
     rpmbuild -bb /root/rpmbuild/SPECS/selinux-policy.spec
@@ -785,7 +785,7 @@ This section describes how to compile Ceph after SPDK and UCX are enabled.
 
     ```sh
     cd ..
-    tar cvf ceph-17.2.7.tar.bz2 ceph-17.2.7/
+    tar -cjvf ceph-17.2.7.tar.bz2 ceph-17.2.7/
     cp ceph-17.2.7/ceph.spec /root/rpmbuild/SPECS/
     cp ceph-17.2.7.tar.bz2 /root/rpmbuild/SOURCES/
     rpmbuild -bb /root/rpmbuild/SPECS/ceph.spec
@@ -2200,7 +2200,7 @@ The default Rx queue depth of UCX is 4096, but the maximum depth supported by SP
 4. Copy the RPM packages generated in [2](#li02284812446) from the compilation container to the newly started container.
 
     ```sh
-    podman cp openeuler2203sp3_build:/root/rpmbuild/RPMS/aarch64 ./
+    podman cp openeuler2203sp4_build:/root/rpmbuild/RPMS/aarch64 ./
     podman cp aarch64 server1:/home
     ```
 

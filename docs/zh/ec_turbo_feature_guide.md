@@ -121,10 +121,12 @@ Ceph的数据存储池分为副本和EC两种类型。EC是一种数据保护方
 1. 下载相关代码和补丁。
 
     ```sh
+    mkdir -p /home/oath
     cd /home/oath  
     wget --no-check-certificate https://gitee.com/src-openeuler/oath-toolkit/repository/archive/openEuler-21.03-20210330.zip  
-    unzip openEuler-21.03-20210330.zip    
-    cd oath-toolkit   
+    unzip openEuler-21.03-20210330.zip
+    mv oath-toolkit-openEuler-21.03-20210330 oath-toolkit
+    cd oath-toolkit
     ```
 
 2. 安装相关依赖。
@@ -137,13 +139,14 @@ Ceph的数据存储池分为副本和EC两种类型。EC是一种数据保护方
 3. 将相关文件移动到`/root/rpmbuild/SOURCES`目录。
 
     ```sh
-    mv /home/oath-toolkit/0001-oath-toolkit-2.6.5-lockfile.patch oath-toolkit-2.6.5.tar.gz /root/rpmbuild/SOURCES/
+    mv /home/oath/oath-toolkit/0001-oath-toolkit-2.6.5-lockfile.patch /root/rpmbuild/SOURCES/
+    mv /home/oath/oath-toolkit/oath-toolkit-2.6.5.tar.gz /root/rpmbuild/SOURCES/
     ```
 
 4. 编译RPM包。
 
     ```sh
-    cd /root/oath-toolkit
+    cd /home/oath/oath-toolkit
     rpmbuild -bb oath-toolkit.spec
     ```
 

@@ -543,7 +543,7 @@ Ceph集群部署各客户端IP地址举例如[**表 2** 客户端部署IP地址]
     3. 编译python-natsort依赖。
 
         ```sh
-        git clone https://gitee.com/src-openeuler/python-natsort.git
+        git clone -b openEuler-25.09 https://gitee.com/src-openeuler/python-natsort.git
         yum install python3-coverage python3-hypothesis python3-pytest python3-pytest-cov python3-pytest-mock -y
         cp python-natsort/* /root/rpmbuild/SOURCES/
         cp python-natsort/* /root/rpmbuild/SPECS/
@@ -631,7 +631,7 @@ Ceph集群部署各客户端IP地址举例如[**表 2** 客户端部署IP地址]
     ```sh
     cd /home
     git clone https://gitee.com/src-openeuler/selinux-policy.git
-    git checkout -b 2203sp3 origin/openEuler-22.03-LTS-SP3
+    git -C selinux-policy checkout -b 2203sp3 origin/openEuler-22.03-LTS-SP3
     cp -r selinux-policy/* /root/rpmbuild/SOURCES/
     cp selinux-policy/selinux-policy.spec /root/rpmbuild/SPECS/
     rpmbuild -bb /root/rpmbuild/SPECS/selinux-policy.spec
@@ -788,7 +788,7 @@ Ceph集群部署各客户端IP地址举例如[**表 2** 客户端部署IP地址]
 
     ```sh
     cd ..
-    tar cvf ceph-17.2.7.tar.bz2 ceph-17.2.7/
+    tar -cjvf ceph-17.2.7.tar.bz2 ceph-17.2.7/
     cp ceph-17.2.7/ceph.spec /root/rpmbuild/SPECS/
     cp ceph-17.2.7.tar.bz2 /root/rpmbuild/SOURCES/
     rpmbuild -bb /root/rpmbuild/SPECS/ceph.spec
@@ -2206,7 +2206,7 @@ TELEMETRY: No legacy callbacks, legacy socket not created
 4. 将[步骤2](#li02284812446)生成的RPM包从编译容器中拷贝到新启动的容器中。
 
     ```sh
-    podman cp openeuler2203sp3_build:/root/rpmbuild/RPMS/aarch64 ./
+    podman cp openeuler2203sp4_build:/root/rpmbuild/RPMS/aarch64 ./
     podman cp aarch64 server1:/home
     ```
 
