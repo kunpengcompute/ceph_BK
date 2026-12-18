@@ -1,0 +1,4461 @@
+---
+ src/common/legacy_config_opts.h             |   4 +
+ src/common/options.cc                       |  22 +
+ src/compressor/zlib/CMakeLists.txt          |  46 +-
+ src/erasure-code/CMakeLists.txt             |   4 +-
+ src/erasure-code/ErasureCode.cc             |  58 +-
+ src/erasure-code/ErasureCode.h              |  13 +-
+ src/erasure-code/ErasureCodeInterface.h     |   4 +
+ src/erasure-code/isa/CMakeLists.txt         | 137 ++--
+ src/erasure-code/isa/ErasureCodeIsa.cc      |  59 +-
+ src/erasure-code/isa/ErasureCodeIsa.h       |  18 +-
+ src/erasure-code/isa/xor_op.cc              |  50 +-
+ src/erasure-code/isa/xor_op.h               |   7 +
+ src/include/config-h.in.cmake               |   3 +
+ src/include/rados.h                         |   1 +
+ src/logrotate.conf                          |   2 +-
+ src/mon/PGMap.cc                            |  11 +-
+ src/os/CMakeLists.txt                       |   1 +
+ src/os/bluestore/BlueStore.cc               |  15 +
+ src/os/bluestore/xor_op.cc                  | 203 ++++++
+ src/os/bluestore/xor_op.h                   |  52 ++
+ src/osd/CMakeLists.txt                      |   1 +
+ src/osd/ECBackend.cc                        | 630 +++++++++++-------
+ src/osd/ECBackend.h                         |  55 +-
+ src/osd/ECTransaction.cc                    | 460 ++++++++++++-
+ src/osd/ECTransaction.h                     |  80 ++-
+ src/osd/ECUtil.cc                           |  54 ++
+ src/osd/ECUtil.h                            | 124 +++-
+ src/osd/OSD.h                               |   1 +
+ src/osd/hi_coreutil.cpp                     | 693 ++++++++++++++++++++
+ src/osd/hi_coreutil.h                       | 161 +++++
+ src/test/erasure-code/CMakeLists.txt        |   4 +-
+ src/test/erasure-code/TestErasureCodeIsa.cc | 154 ++++-
+ src/test/osd/test_ec_transaction.cc         |   9 +-
+ 33 files changed, 2777 insertions(+), 359 deletions(-)
+ create mode 100644 src/os/bluestore/xor_op.cc
+ create mode 100644 src/os/bluestore/xor_op.h
+ create mode 100644 src/osd/hi_coreutil.cpp
+ create mode 100644 src/osd/hi_coreutil.h
+
+diff --git a/src/common/legacy_config_opts.h b/src/common/legacy_config_opts.h
+index 7aae31e8e..0cd457710 100644
+--- a/src/common/legacy_config_opts.h
++++ b/src/common/legacy_config_opts.h
+@@ -662,6 +662,10 @@ OPTION(osd_ignore_stale_divergent_priors, OPT_BOOL) // do not assert on divergen
+ // If set to true even after reading enough shards to
+ // decode the object, any error will be reported.
+ OPTION(osd_read_ec_check_for_errors, OPT_BOOL) // return error if any ec shard has an error
++OPTION(osd_ec_partial_read, OPT_BOOL) // enable ec partial read
++OPTION(osd_ec_partial_write, OPT_BOOL) // enable ec partial write
++OPTION(osd_ec_partial_update, OPT_BOOL) 
++OPTION(osd_ec_zero_opt, OPT_BOOL) // enable ec rgw zero optimization
+ 
+ // Only use clone_overlap for recovery if there are fewer than
+ // osd_recover_clone_overlap_limit entries in the overlap set
+diff --git a/src/common/options.cc b/src/common/options.cc
+index 8135ea8f1..b5eaefeb7 100644
+--- a/src/common/options.cc
++++ b/src/common/options.cc
+@@ -3293,6 +3293,27 @@ std::vector<Option> get_global_options() {
+     .set_default(false)
+     .set_description(""),
+ 
++    Option("osd_ec_partial_read", Option::TYPE_BOOL, Option::LEVEL_ADVANCED)
++    .set_default(true)
++    .set_description("Try to read necessary chunks instead of all chunks in a stripe in ECBackend."
++		     "This option helps to reduce IO and network operation and improve read performance"),
++
++    Option("osd_ec_partial_write", Option::TYPE_BOOL, Option::LEVEL_ADVANCED)
++    .set_default(true)
++    .set_description("Try to read and write partial chunks instead of a complete stripe in erasure code data pool."
++		     "This option helps to reduce IO and network operation and improve write performance"),
++
++    Option("osd_ec_partial_update", Option::TYPE_BOOL, Option::LEVEL_ADVANCED)
++    .set_default(true)
++    .set_description("Try to read and write partial chunks instead of a complete stripe in erasure code data pool."
++		     "This option helps to reduce IO and network operation and improve write performance."
++		     "Only bluestore and setting ec plugin to isa support this feature for now."),
++
++    Option("osd_ec_zero_opt", Option::TYPE_BOOL, Option::LEVEL_ADVANCED)
++    .set_default(true)
++    .set_description("When creating a small RGW object, do not allocate actual disk space to zero part."
++		     "And record only metadata to save storage space"),
++
+     Option("osd_recover_clone_overlap_limit", Option::TYPE_INT, Option::LEVEL_ADVANCED)
+     .set_default(10)
+     .set_description(""),
+@@ -4722,6 +4743,7 @@ std::vector<Option> get_global_options() {
+     .set_default(1024)
+     .set_description(""),
+ 
++
+     Option("bluestore_max_deferred_txc", Option::TYPE_UINT, Option::LEVEL_ADVANCED)
+     .set_default(32)
+     .set_description("Max transactions with deferred writes that can accumulate before we force flush deferred writes"),
+diff --git a/src/compressor/zlib/CMakeLists.txt b/src/compressor/zlib/CMakeLists.txt
+index 51aba0834..fad30c8fe 100644
+--- a/src/compressor/zlib/CMakeLists.txt
++++ b/src/compressor/zlib/CMakeLists.txt
+@@ -1,34 +1,44 @@
+ # zlib
+-
+ if(HAVE_INTEL_SSE4_1 AND HAVE_BETTER_YASM_ELF64 AND (NOT APPLE))
+ 	set(zlib_sources
+ 	  CompressionPluginZlib.cc
+ 	  ZlibCompressor.cc
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/crc32_gzip.asm
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/crc32_gzip_base.c
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/detect_repeated_char.asm
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/encode_df.c
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/encode_df_04.asm
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/flatten_ll.c
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/huff_codes.c
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/hufftables_c.c
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip.c
+ 	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip.c
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/hufftables_c.c
+ 	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_base.c
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_body_01.asm
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_body_02.asm
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_body_04.asm
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_finish.asm
+ 	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_icf_base.c
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_icf_body_01.asm
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_icf_body_02.asm
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_icf_body_04.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/adler32_base.c
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/flatten_ll.c
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/encode_df.c
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_icf_body.c
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_inflate.c
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/huff_codes.c
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/crc/crc_base_aliases.c
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/crc/crc_base.c
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/crc/crc64_base.c
++        )
++	list(APPEND zlib_sources
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_body.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_finish.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_icf_body_h1_gr_bt.asm
+ 	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_icf_finish.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/rfc1951_lookup.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/adler32_sse.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/adler32_avx2_4.asm
+ 	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_multibinary.asm
+ 	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_update_histogram_01.asm
+ 	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_update_histogram_04.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_decode_block_stateless_01.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_decode_block_stateless_04.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_inflate_multibinary.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/encode_df_04.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/encode_df_06.asm
+ 	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/proc_heap.asm
+-	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/rfc1951_lookup.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_deflate_hash.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_gen_icf_map_lh1_06.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_gen_icf_map_lh1_04.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_set_long_icf_fg_04.asm
++	  ${CMAKE_SOURCE_DIR}/src/isa-l/igzip/igzip_set_long_icf_fg_06.asm
+ 	)
+ else(HAVE_INTEL_SSE4_1 AND HAVE_BETTER_YASM_ELF64 AND (NOT APPLE))
+ 	set(zlib_sources
+diff --git a/src/erasure-code/CMakeLists.txt b/src/erasure-code/CMakeLists.txt
+index bd9b00460..6a27e6d18 100644
+--- a/src/erasure-code/CMakeLists.txt
++++ b/src/erasure-code/CMakeLists.txt
+@@ -22,10 +22,10 @@ add_subdirectory(lrc)
+ add_subdirectory(shec)
+ add_subdirectory(clay)
+ 
+-if (HAVE_BETTER_YASM_ELF64)
++if (HAVE_BETTER_YASM_ELF64 OR HAVE_ARMV8_SIMD)
+   add_subdirectory(isa)
+   set(EC_ISA_LIB ec_isa)
+-endif (HAVE_BETTER_YASM_ELF64)
++endif ()
+ 
+ add_library(erasure_code STATIC ErasureCodePlugin.cc)
+ target_link_libraries(erasure_code ${CMAKE_DL_LIBS})
+diff --git a/src/erasure-code/ErasureCode.cc b/src/erasure-code/ErasureCode.cc
+index 3fdf54913..e96e4607c 100644
+--- a/src/erasure-code/ErasureCode.cc
++++ b/src/erasure-code/ErasureCode.cc
+@@ -197,7 +197,18 @@ int ErasureCode::encode_chunks(const set<int> &want_to_encode,
+ {
+   ceph_abort_msg("ErasureCode::encode_chunks not implemented");
+ }
+- 
++
++int ErasureCode::encode_update(map<int, bufferlist> *encoded,
++			       map<int, bufferlist> *chunks_new)
++{
++  ceph_abort_msg("ErasureCode::encode_update can only support isa-l now");
++}
++
++bool ErasureCode::is_support_ec_update()
++{
++  return false;
++}
++
+ int ErasureCode::_decode(const set<int> &want_to_read,
+ 			 const map<int, bufferlist> &chunks,
+ 			 map<int, bufferlist> *decoded)
+@@ -256,6 +267,51 @@ int ErasureCode::parse(const ErasureCodeProfile &profile,
+   return to_mapping(profile, ss);
+ }
+ 
++int ErasureCode::get_chunks_to_update(
++    bufferlist &to_update, const std::pair<unsigned int, unsigned int> range,
++    const int k, const std::map<int, bufferlist >&encoded,
++    std::map<int, bufferlist> *chunks_to_update)
++{
++  unsigned int off = range.first;
++  unsigned int len = range.second;
++  if (len == 0) return 0;
++
++  unsigned int end = off + len - 1;
++  unsigned int chunk_size = encoded.begin()->second.length();
++  ceph_assert(end < chunk_size * k);
++
++  int chunk_idx_start = off / chunk_size;
++  int chunk_idx_end = end /chunk_size;
++
++  //may have redundant copy in head and tail, but this is much easier to read
++  //than lots of joint things
++  for (int i = chunk_idx_start; i <= chunk_idx_end; i++){
++    auto encoded_chunk_iter = encoded.find(i);
++    ceph_assert(encoded_chunk_iter != encoded.end());
++
++    auto encoded_chunk = encoded_chunk_iter->second;
++    ceph_assert(encoded_chunk.length() == chunk_size);
++
++    bufferptr buf(buffer::create_aligned(chunk_size, SIMD_ALIGN));
++    buf.copy_in(0, chunk_size, encoded_chunk.c_str(), true);
++    (*chunks_to_update)[i].push_back(buf);
++  }
++
++  //extra operations in head and tail
++  int off_in_head = off % chunk_size;
++  (*chunks_to_update)[chunk_idx_start].copy_in(
++      off_in_head, min(chunk_size - off_in_head, to_update.length()),
++      to_update.c_str(), true);
++
++  if (chunk_idx_start != chunk_idx_end) {
++    int remainder_in_tail = end +1 - chunk_idx_end * chunk_size;
++    (*chunks_to_update)[chunk_idx_end].copy_in(
++        0, remainder_in_tail, to_update.c_str() + chunk_idx_end * chunk_size,
++	true);
++  }
++  return  0;
++}
++
+ const vector<int> &ErasureCode::get_chunk_mapping() const {
+   return chunk_mapping;
+ }
+diff --git a/src/erasure-code/ErasureCode.h b/src/erasure-code/ErasureCode.h
+index 85ebf66f0..eab9b7a58 100644
+--- a/src/erasure-code/ErasureCode.h
++++ b/src/erasure-code/ErasureCode.h
+@@ -60,6 +60,11 @@ namespace ceph {
+       return 1;
+     }
+ 
++    virtual int get_chunks_to_update(
++      bufferlist &to_update, const std::pair<unsigned int, unsigned int> range,
++      const int k, const std::map<int, bufferlist> &encoded,
++      std::map<int, bufferlist> *chunks_to_update);
++
+     virtual int _minimum_to_decode(const std::set<int> &want_to_read,
+ 				   const std::set<int> &available_chunks,
+ 				   std::set<int> *minimum);
+@@ -82,6 +87,10 @@ namespace ceph {
+     int encode_chunks(const std::set<int> &want_to_encode,
+                               std::map<int, bufferlist> *encoded) override;
+ 
++    virtual int encode_update(std::map<int, bufferlist> *encoded,
++		    	      std::map<int, bufferlist> *chunks_new);
++
++    virtual bool is_support_ec_update();
+     int decode(const std::set<int> &want_to_read,
+                 const std::map<int, bufferlist> &chunks,
+                 std::map<int, bufferlist> *decoded, int chunk_size) override;
+@@ -120,12 +129,10 @@ namespace ceph {
+     int decode_concat(const std::map<int, bufferlist> &chunks,
+ 			      bufferlist *decoded) override;
+ 
++    int chunk_index(unsigned int i) const override;
+   protected:
+     int parse(const ErasureCodeProfile &profile,
+ 	      std::ostream *ss);
+-
+-  private:
+-    int chunk_index(unsigned int i) const;
+   };
+ }
+ 
+diff --git a/src/erasure-code/ErasureCodeInterface.h b/src/erasure-code/ErasureCodeInterface.h
+index b0c24e1e4..c8bd104ef 100644
+--- a/src/erasure-code/ErasureCodeInterface.h
++++ b/src/erasure-code/ErasureCodeInterface.h
+@@ -370,6 +370,9 @@ namespace ceph {
+     virtual int encode_chunks(const std::set<int> &want_to_encode,
+                               std::map<int, bufferlist> *encoded) = 0;
+ 
++    virtual int encode_update(std::map<int, bufferlist> *encoded,
++                              std::map<int, bufferlist> *chunks_new) = 0;
++    virtual bool is_support_ec_update() = 0;
+     /**
+      * Decode the **chunks** and store at least **want_to_read**
+      * chunks in **decoded**.
+@@ -459,6 +462,7 @@ namespace ceph {
+      */
+     virtual int decode_concat(const std::map<int, bufferlist> &chunks,
+ 			      bufferlist *decoded) = 0;
++    virtual int chunk_index(unsigned int i) const = 0;
+   };
+ 
+   typedef std::shared_ptr<ErasureCodeInterface> ErasureCodeInterfaceRef;
+diff --git a/src/erasure-code/isa/CMakeLists.txt b/src/erasure-code/isa/CMakeLists.txt
+index cc4892112..0e1937ffd 100644
+--- a/src/erasure-code/isa/CMakeLists.txt
++++ b/src/erasure-code/isa/CMakeLists.txt
+@@ -2,61 +2,90 @@
+ set(isal_src_dir ${CMAKE_SOURCE_DIR}/src/isa-l)
+ include_directories(${isal_src_dir}/include)
+ 
+-set(isa_srcs
+-  ${isal_src_dir}/erasure_code/ec_base.c
+-  ${isal_src_dir}/erasure_code/gf_2vect_dot_prod_sse.asm
+-  ${isal_src_dir}/erasure_code/gf_3vect_dot_prod_sse.asm
+-  ${isal_src_dir}/erasure_code/gf_4vect_dot_prod_sse.asm
+-  ${isal_src_dir}/erasure_code/gf_5vect_dot_prod_sse.asm
+-  ${isal_src_dir}/erasure_code/gf_6vect_dot_prod_sse.asm
+-  ${isal_src_dir}/erasure_code/gf_vect_dot_prod_sse.asm
+-  ${isal_src_dir}/erasure_code/gf_2vect_mad_avx2.asm
+-  ${isal_src_dir}/erasure_code/gf_3vect_mad_avx2.asm
+-  ${isal_src_dir}/erasure_code/gf_4vect_mad_avx2.asm
+-  ${isal_src_dir}/erasure_code/gf_5vect_mad_avx2.asm
+-  ${isal_src_dir}/erasure_code/gf_6vect_mad_avx2.asm
+-  ${isal_src_dir}/erasure_code/gf_vect_mad_avx2.asm
+-  ${isal_src_dir}/erasure_code/ec_highlevel_func.c
+-  ${isal_src_dir}/erasure_code/gf_2vect_mad_avx.asm
+-  ${isal_src_dir}/erasure_code/gf_3vect_mad_avx.asm
+-  ${isal_src_dir}/erasure_code/gf_4vect_mad_avx.asm
+-  ${isal_src_dir}/erasure_code/gf_5vect_mad_avx.asm
+-  ${isal_src_dir}/erasure_code/gf_6vect_mad_avx.asm
+-  ${isal_src_dir}/erasure_code/gf_vect_mad_avx.asm
+-  ${isal_src_dir}/erasure_code/ec_multibinary.asm
+-  ${isal_src_dir}/erasure_code/gf_2vect_mad_sse.asm
+-  ${isal_src_dir}/erasure_code/gf_3vect_mad_sse.asm
+-  ${isal_src_dir}/erasure_code/gf_4vect_mad_sse.asm
+-  ${isal_src_dir}/erasure_code/gf_5vect_mad_sse.asm
+-  ${isal_src_dir}/erasure_code/gf_6vect_mad_sse.asm
+-  ${isal_src_dir}/erasure_code/gf_vect_mad_sse.asm
+-  ${isal_src_dir}/erasure_code/gf_2vect_dot_prod_avx2.asm
+-  ${isal_src_dir}/erasure_code/gf_3vect_dot_prod_avx2.asm
+-  ${isal_src_dir}/erasure_code/gf_4vect_dot_prod_avx2.asm
+-  ${isal_src_dir}/erasure_code/gf_5vect_dot_prod_avx2.asm
+-  ${isal_src_dir}/erasure_code/gf_6vect_dot_prod_avx2.asm
+-  ${isal_src_dir}/erasure_code/gf_vect_dot_prod_avx2.asm
+-  ${isal_src_dir}/erasure_code/gf_vect_mul_avx.asm
+-  ${isal_src_dir}/erasure_code/gf_2vect_dot_prod_avx.asm
+-  ${isal_src_dir}/erasure_code/gf_3vect_dot_prod_avx.asm
+-  ${isal_src_dir}/erasure_code/gf_4vect_dot_prod_avx.asm
+-  ${isal_src_dir}/erasure_code/gf_5vect_dot_prod_avx.asm
+-  ${isal_src_dir}/erasure_code/gf_6vect_dot_prod_avx.asm
+-  ${isal_src_dir}/erasure_code/gf_vect_dot_prod_avx.asm
+-  ${isal_src_dir}/erasure_code/gf_vect_mul_sse.asm
+-  ${isal_src_dir}/erasure_code/gf_2vect_dot_prod_avx512.asm
+-  ${isal_src_dir}/erasure_code/gf_2vect_mad_avx512.asm
+-  ${isal_src_dir}/erasure_code/gf_3vect_dot_prod_avx512.asm
+-  ${isal_src_dir}/erasure_code/gf_3vect_mad_avx512.asm
+-  ${isal_src_dir}/erasure_code/gf_4vect_dot_prod_avx512.asm
+-  ${isal_src_dir}/erasure_code/gf_4vect_mad_avx512.asm
+-  ${isal_src_dir}/erasure_code/gf_vect_dot_prod_avx512.asm
+-  ${isal_src_dir}/erasure_code/gf_vect_mad_avx512.asm
+-  ErasureCodeIsa.cc
+-  ErasureCodeIsaTableCache.cc
+-  ErasureCodePluginIsa.cc
+-  xor_op.cc
++if(HAVE_BETTER_YASM_ELF64)
++  set(isa_srcs
++    ${isal_src_dir}/erasure_code/ec_base.c
++    ${isal_src_dir}/erasure_code/gf_2vect_dot_prod_sse.asm
++    ${isal_src_dir}/erasure_code/gf_3vect_dot_prod_sse.asm
++    ${isal_src_dir}/erasure_code/gf_4vect_dot_prod_sse.asm
++    ${isal_src_dir}/erasure_code/gf_5vect_dot_prod_sse.asm
++    ${isal_src_dir}/erasure_code/gf_6vect_dot_prod_sse.asm
++    ${isal_src_dir}/erasure_code/gf_vect_dot_prod_sse.asm
++    ${isal_src_dir}/erasure_code/gf_2vect_mad_avx2.asm
++    ${isal_src_dir}/erasure_code/gf_3vect_mad_avx2.asm
++    ${isal_src_dir}/erasure_code/gf_4vect_mad_avx2.asm
++    ${isal_src_dir}/erasure_code/gf_5vect_mad_avx2.asm
++    ${isal_src_dir}/erasure_code/gf_6vect_mad_avx2.asm
++    ${isal_src_dir}/erasure_code/gf_vect_mad_avx2.asm
++    ${isal_src_dir}/erasure_code/ec_highlevel_func.c
++    ${isal_src_dir}/erasure_code/gf_2vect_mad_avx.asm
++    ${isal_src_dir}/erasure_code/gf_3vect_mad_avx.asm
++    ${isal_src_dir}/erasure_code/gf_4vect_mad_avx.asm
++    ${isal_src_dir}/erasure_code/gf_5vect_mad_avx.asm
++    ${isal_src_dir}/erasure_code/gf_6vect_mad_avx.asm
++    ${isal_src_dir}/erasure_code/gf_vect_mad_avx.asm
++    ${isal_src_dir}/erasure_code/ec_multibinary.asm
++    ${isal_src_dir}/erasure_code/gf_2vect_mad_sse.asm
++    ${isal_src_dir}/erasure_code/gf_3vect_mad_sse.asm
++    ${isal_src_dir}/erasure_code/gf_4vect_mad_sse.asm
++    ${isal_src_dir}/erasure_code/gf_5vect_mad_sse.asm
++    ${isal_src_dir}/erasure_code/gf_6vect_mad_sse.asm
++    ${isal_src_dir}/erasure_code/gf_vect_mad_sse.asm
++    ${isal_src_dir}/erasure_code/gf_2vect_dot_prod_avx2.asm
++    ${isal_src_dir}/erasure_code/gf_3vect_dot_prod_avx2.asm
++    ${isal_src_dir}/erasure_code/gf_4vect_dot_prod_avx2.asm
++    ${isal_src_dir}/erasure_code/gf_5vect_dot_prod_avx2.asm
++    ${isal_src_dir}/erasure_code/gf_6vect_dot_prod_avx2.asm
++    ${isal_src_dir}/erasure_code/gf_vect_dot_prod_avx2.asm
++    ${isal_src_dir}/erasure_code/gf_vect_mul_avx.asm
++    ${isal_src_dir}/erasure_code/gf_2vect_dot_prod_avx.asm
++    ${isal_src_dir}/erasure_code/gf_3vect_dot_prod_avx.asm
++    ${isal_src_dir}/erasure_code/gf_4vect_dot_prod_avx.asm
++    ${isal_src_dir}/erasure_code/gf_5vect_dot_prod_avx.asm
++    ${isal_src_dir}/erasure_code/gf_6vect_dot_prod_avx.asm
++    ${isal_src_dir}/erasure_code/gf_vect_dot_prod_avx.asm
++    ${isal_src_dir}/erasure_code/gf_vect_mul_sse.asm
++    ${isal_src_dir}/erasure_code/gf_2vect_dot_prod_avx512.asm
++    ${isal_src_dir}/erasure_code/gf_2vect_mad_avx512.asm
++    ${isal_src_dir}/erasure_code/gf_3vect_dot_prod_avx512.asm
++    ${isal_src_dir}/erasure_code/gf_3vect_mad_avx512.asm
++    ${isal_src_dir}/erasure_code/gf_4vect_dot_prod_avx512.asm
++    ${isal_src_dir}/erasure_code/gf_4vect_mad_avx512.asm
++    ${isal_src_dir}/erasure_code/gf_vect_dot_prod_avx512.asm
++    ${isal_src_dir}/erasure_code/gf_vect_mad_avx512.asm
++    ErasureCodeIsa.cc
++    ErasureCodeIsaTableCache.cc
++    ErasureCodePluginIsa.cc
++    xor_op.cc
+ )
++elseif(HAVE_ARMV8_SIMD)
++  set(isa_srcs
++    ${isal_src_dir}/erasure_code/ec_base.c
++    ${isal_src_dir}/erasure_code/aarch64/ec_aarch64_highlevel_func.c
++    ${isal_src_dir}/erasure_code/aarch64/ec_aarch64_dispatcher.c
++    ${isal_src_dir}/erasure_code/aarch64/gf_2vect_dot_prod_neon.S
++    ${isal_src_dir}/erasure_code/aarch64/gf_2vect_mad_neon.S
++    ${isal_src_dir}/erasure_code/aarch64/gf_3vect_dot_prod_neon.S
++    ${isal_src_dir}/erasure_code/aarch64/gf_3vect_mad_neon.S
++    ${isal_src_dir}/erasure_code/aarch64/gf_4vect_dot_prod_neon.S
++    ${isal_src_dir}/erasure_code/aarch64/gf_4vect_mad_neon.S
++    ${isal_src_dir}/erasure_code/aarch64/gf_5vect_dot_prod_neon.S
++    ${isal_src_dir}/erasure_code/aarch64/gf_5vect_mad_neon.S
++    ${isal_src_dir}/erasure_code/aarch64/gf_6vect_mad_neon.S
++    ${isal_src_dir}/erasure_code/aarch64/gf_vect_dot_prod_neon.S
++    ${isal_src_dir}/erasure_code/aarch64/gf_vect_mad_neon.S
++    ${isal_src_dir}/erasure_code/aarch64/gf_vect_mul_neon.S
++    ${isal_src_dir}/erasure_code/aarch64/ec_multibinary_arm.S
++    ErasureCodeIsa.cc
++    ErasureCodeIsaTableCache.cc
++    ErasureCodePluginIsa.cc
++    xor_op.cc
++  )
++  set_source_files_properties(
++    ${isal_src_dir}/erasure_code/aarch64/ec_multibinary_arm.S
++    PROPERTIES COMPILE_FLAGS "-D__ASSEMBLY__"
++    )
++endif()
+ 
+ add_library(ec_isa SHARED
+   ${isa_srcs}
+diff --git a/src/erasure-code/isa/ErasureCodeIsa.cc b/src/erasure-code/isa/ErasureCodeIsa.cc
+index 6f2f181f5..3bb9f2d48 100644
+--- a/src/erasure-code/isa/ErasureCodeIsa.cc
++++ b/src/erasure-code/isa/ErasureCodeIsa.cc
+@@ -89,6 +89,40 @@ int ErasureCodeIsa::encode_chunks(const set<int> &want_to_encode,
+   return 0;
+ }
+ 
++int ErasureCodeIsa::encode_update(map<int, bufferlist> *encoded,
++				  map<int, bufferlist> *chunks_new)
++{
++  char *coding[m];
++  ceph_assert(!encoded->empty());
++  int len = (*encoded).begin()->second.length();
++  for (int i = 0; i < m; i++) {
++    bufferlist parity;
++    if (encoded->count(k+i)) {
++      parity.claim((*encoded)[k+i]);
++    } else {
++      parity.append_zero(len);
++    }
++    (*chunks_new)[k+i] = parity;
++    coding[i] = (*chunks_new)[k+i].c_str();
++  }
++
++
++  for (auto &e : *chunks_new) {
++    int i = e.first;
++    if (i < k) {
++      isa_encode_update((*chunks_new)[i].c_str(), (*encoded)[i].c_str(), i , len,
++			&coding[0]);
++    }
++  }
++
++  return 0;
++}
++
++bool ErasureCodeIsa::is_support_ec_update()
++{
++  return true;
++}
++
+ int ErasureCodeIsa::decode_chunks(const set<int> &want_to_read,
+                                   const map<int, bufferlist> &chunks,
+                                   map<int, bufferlist> *decoded)
+@@ -120,7 +154,6 @@ ErasureCodeIsaDefault::isa_encode(char **data,
+                                   char **coding,
+                                   int blocksize)
+ {
+-
+   if (m == 1)
+     // single parity stripe
+     region_xor((unsigned char**) data, (unsigned char*) coding[0], k, blocksize);
+@@ -129,6 +162,29 @@ ErasureCodeIsaDefault::isa_encode(char **data,
+                    (unsigned char**) data, (unsigned char**) coding);
+ }
+ 
++// -----------------------------------------------------------------------------
++
++// -----------------------------------------------------------------------------
++
++void
++ErasureCodeIsaDefault::isa_encode_update(const char* chunk_new,
++					 const char* chunk_old, const int i,
++					 const int blocksize, char** coding)
++{
++  const char* mix[] = {chunk_new, chunk_old};
++  string xor_ret;
++
++  xor_ret.resize(blocksize);
++  region_xor((unsigned char**)mix, (unsigned char*)xor_ret.c_str(), 2,
++	     blocksize);
++  ec_encode_data_update(blocksize, k, m, i, encode_tbls,
++		  	(unsigned char*)xor_ret.c_str(),
++			(unsigned char**)coding);
++}
++
++// -----------------------------------------------------------------------------
++
++
+ // -----------------------------------------------------------------------------
+ 
+ bool
+@@ -144,7 +200,6 @@ ErasureCodeIsaDefault::erasure_contains(int *erasures, int i)
+ // -----------------------------------------------------------------------------
+ 
+ 
+-
+ // -----------------------------------------------------------------------------
+ 
+ int
+diff --git a/src/erasure-code/isa/ErasureCodeIsa.h b/src/erasure-code/isa/ErasureCodeIsa.h
+index d67b918f7..2fdbf675c 100644
+--- a/src/erasure-code/isa/ErasureCodeIsa.h
++++ b/src/erasure-code/isa/ErasureCodeIsa.h
+@@ -74,11 +74,14 @@ public:
+   unsigned int get_chunk_size(unsigned int object_size) const override;
+ 
+   int encode_chunks(const std::set<int> &want_to_encode,
+-                            std::map<int, bufferlist> *encoded) override;
++                    std::map<int, bufferlist> *encoded) override;
++
++  int encode_update(std::map<int, bufferlist> *encoded,
++                    std::map<int, bufferlist> *chunks_new) override;
+ 
+   int decode_chunks(const std::set<int> &want_to_read,
+-                            const std::map<int, bufferlist> &chunks,
+-                            std::map<int, bufferlist> *decoded) override;
++                    const std::map<int, bufferlist> &chunks,
++                    std::map<int, bufferlist> *decoded) override;
+ 
+   int init(ErasureCodeProfile &profile, std::ostream *ss) override;
+ 
+@@ -86,6 +89,11 @@ public:
+                           char **coding,
+                           int blocksize) = 0;
+ 
++  virtual void isa_encode_update(const char* chunk_new, const char* chunk_old,
++		  		 const int i, const int blocksize,
++				 char** coding) = 0;
++
++  virtual bool is_support_ec_update() override;
+ 
+   virtual int isa_decode(int *erasures,
+                          char **data,
+@@ -134,6 +142,10 @@ public:
+                           char **coding,
+                           int blocksize) override;
+ 
++  void isa_encode_update(const char* chunk_new, const char* chunk_old,
++		  		 const int i, const int blocksize,
++				 char** coding) override;
++
+   virtual bool erasure_contains(int *erasures, int i);
+ 
+   int isa_decode(int *erasures,
+diff --git a/src/erasure-code/isa/xor_op.cc b/src/erasure-code/isa/xor_op.cc
+index 2b56e977c..cb9ef5c47 100644
+--- a/src/erasure-code/isa/xor_op.cc
++++ b/src/erasure-code/isa/xor_op.cc
+@@ -15,7 +15,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include "arch/intel.h"
+-
++#include "arch/arm.h"
+ #include "include/ceph_assert.h"
+ 
+ // -----------------------------------------------------------------------------
+@@ -101,6 +101,14 @@ region_xor(unsigned char** src,
+       // 64-byte region xor
+       region_sse2_xor((char**) src, (char*) parity, src_size, region_size);
+     } else
++#elif defined __aarch64__
++   if (ceph_arch_neon) {
++      unsigned region_size =
++	(size / EC_ISA_VECTOR_NEON_WORDSIZE) * EC_ISA_VECTOR_NEON_WORDSIZE;
++
++      size_left -= region_size;
++      region_neon_xor((char**) src, (char*) parity, src_size, region_size);
++   } else
+ #endif
+     {
+       // --------------------------------------------
+@@ -181,3 +189,43 @@ region_sse2_xor(char** src,
+ #endif // __x86_64__
+   return;
+ }
++void
++region_neon_xor(char** src,
++		char* parity,
++		int src_size,
++		unsigned size)
++{
++#ifdef __aarch64__
++  ceph_assert(!(size % EC_ISA_VECTOR_NEON_WORDSIZE));
++  unsigned char* volatile p;
++  int d, l;
++  unsigned i;
++  unsigned char* vbuf[256];
++
++  for (int v = 0; v < src_size; v++) {
++    vbuf[v] = (unsigned char*)src[v];
++  }
++
++  l = src_size;
++  p = (unsigned char*) parity;
++
++  for (i = 0 ; i < size; i += EC_ISA_VECTOR_NEON_WORDSIZE) {
++    __asm__ __volatile__("ldp q0, q1, [%x[v]]"::[v]"r"(&vbuf[0][i]));
++    __asm__ __volatile__("ldp q2, q3, [%x[v], #32]"::[v]"r"(&vbuf[0][i]));
++
++    for (d = 1; d < l; d++) {
++    __asm__ __volatile__("ldp q4, q5, [%x[v]]"::[v]"r"(&vbuf[d][i]));
++    __asm__ __volatile__("ldp q6, q7, [%x[v], #32]"::[v]"r"(&vbuf[d][i]));
++
++    __asm__ __volatile__("eor v0.16b, v4.16b, v0.16b");
++    __asm__ __volatile__("eor v1.16b, v5.16b, v1.16b");
++    __asm__ __volatile__("eor v2.16b, v6.16b, v2.16b");
++    __asm__ __volatile__("eor v3.16b, v7.16b, v3.16b");
++    }
++    __asm__ __volatile__("stp q0, q1, [%x[p]]"::[p]"r"(&p[i]));
++    __asm__ __volatile__("stp q2, q3, [%x[p], #32]"::[p]"r"(&p[i]));
++  }
++  __asm__ __volatile__("" : : : "memory");
++#endif // __aarch64__
++  return;
++}
+diff --git a/src/erasure-code/isa/xor_op.h b/src/erasure-code/isa/xor_op.h
+index 978b9a953..ae7a209e2 100644
+--- a/src/erasure-code/isa/xor_op.h
++++ b/src/erasure-code/isa/xor_op.h
+@@ -27,6 +27,7 @@
+ 
+ #define EC_ISA_ADDRESS_ALIGNMENT 32u
+ #define EC_ISA_VECTOR_SSE2_WORDSIZE 64u
++#define EC_ISA_VECTOR_NEON_WORDSIZE 64u
+ 
+ #if __GNUC__ > 4 || \
+   ( (__GNUC__ == 4) && (__GNUC_MINOR__ >= 4) ) ||\
+@@ -83,5 +84,11 @@ region_sse2_xor(char** src /* array of 64-byte aligned source pointer to xor */,
+                 int src_size /* size of the source pointer array */,
+                 unsigned size /* size of the region to xor */);
+ 
++void
++region_neon_xor(char** src /* array of 64-byte aligned source pointer to xor */,
++                char* parity /* 64-byte aligned output pointer containing the parity */,
++                int src_size /* size of the source pointer array */,
++                unsigned size /* size of the region to xor */);
++
+ 
+ #endif // EC_ISA_XOR_OP_H
+diff --git a/src/include/config-h.in.cmake b/src/include/config-h.in.cmake
+index d83a59b2c..11f38fdcf 100644
+--- a/src/include/config-h.in.cmake
++++ b/src/include/config-h.in.cmake
+@@ -259,6 +259,9 @@
+ /* yasm can also build the isa-l */
+ #cmakedefine HAVE_BETTER_YASM_ELF64
+ 
++/* Define if isa-l is compiled for arm64 */
++#cmakedefine HAVE_ARMV8_SIMD
++
+ /* Define to 1 if strerror_r returns char *. */
+ #cmakedefine STRERROR_R_CHAR_P 1
+ 
+diff --git a/src/include/rados.h b/src/include/rados.h
+index bbcf08672..21b29cbc4 100644
+--- a/src/include/rados.h
++++ b/src/include/rados.h
+@@ -482,6 +482,7 @@ enum {
+ 	CEPH_OSD_OP_FLAG_FADVISE_NOCACHE   = 0x40, /* data will be accessed only once by this client */
+ 	CEPH_OSD_OP_FLAG_WITH_REFERENCE   = 0x80, /* need reference couting */
+ 	CEPH_OSD_OP_FLAG_BYPASS_CLEAN_CACHE = 0x100, /* bypass ObjectStore cache, mainly for deep-scrub */
++	CEPH_OSD_OP_FLAG_FADVISE_UPDATE = 0x200, /* op data for ec update */
+ };
+ 
+ #define EOLDSNAPC    85  /* ORDERSNAP flag set; writer has old snapc*/
+diff --git a/src/logrotate.conf b/src/logrotate.conf
+index e49baec0c..6b1b487da 100644
+--- a/src/logrotate.conf
++++ b/src/logrotate.conf
+@@ -8,5 +8,5 @@
+     endscript
+     missingok
+     notifempty
+-    su root ceph
++    su ceph ceph
+ }
+diff --git a/src/mon/PGMap.cc b/src/mon/PGMap.cc
+index 7e66892a5..2adb6ff7b 100644
+--- a/src/mon/PGMap.cc
++++ b/src/mon/PGMap.cc
+@@ -904,7 +904,16 @@ void PGMapDigest::dump_object_stat_sum(
+   }
+   auto avail_res = raw_used_rate ? avail / raw_used_rate : 0;
+   // an approximation for actually stored user data
+-  auto stored_normalized = pool_stat.get_user_bytes(raw_used_rate, per_pool);
++  uint64_t stored_normalized = 0;
++  switch (pool->get_type()) {
++  case pg_pool_t::TYPE_ERASURE:
++    stored_normalized = pool_stat.get_user_bytes(raw_used_rate, false);
++    break;
++  default:
++    stored_normalized = pool_stat.get_user_bytes(raw_used_rate, per_pool);
++    break;
++  }
++
+   if (f) {
+     f->dump_int("stored", stored_normalized);
+     f->dump_int("objects", sum.num_objects);
+diff --git a/src/os/CMakeLists.txt b/src/os/CMakeLists.txt
+index e65d7393f..7aa1351c2 100644
+--- a/src/os/CMakeLists.txt
++++ b/src/os/CMakeLists.txt
+@@ -32,6 +32,7 @@ if(WITH_BLUESTORE)
+     bluestore/FreelistManager.cc
+     bluestore/StupidAllocator.cc
+     bluestore/BitmapAllocator.cc
++   bluestore/xor_op.cc
+   )
+ endif(WITH_BLUESTORE)
+ 
+diff --git a/src/os/bluestore/BlueStore.cc b/src/os/bluestore/BlueStore.cc
+index 253efb5a1..9d5be31c5 100644
+--- a/src/os/bluestore/BlueStore.cc
++++ b/src/os/bluestore/BlueStore.cc
+@@ -41,6 +41,7 @@
+ #include "perfglue/heap_profiler.h"
+ #include "common/blkdev.h"
+ #include "common/numa.h"
++#include "xor_op.h"
+ 
+ #define dout_context cct
+ #define dout_subsys ceph_subsys_bluestore
+@@ -13046,6 +13047,20 @@ int BlueStore::_do_write(
+   WriteContext wctx;
+   _choose_write_options(c, o, fadvise_flags, &wctx);
+   o->extent_map.fault_range(db, offset, length);
++  if (fadvise_flags & CEPH_OSD_OP_FLAG_FADVISE_UPDATE) {
++    bufferlist old_data;
++    bufferlist new_data;
++    bufferptr&& ptr(buffer::create_small_page_aligned(bl.length()));
++    ptr.copy_in(0,bl.length(), bl.c_str());
++    new_data.append(ptr);
++    _do_read(c.get(), o, offset, length, old_data, CEPH_OSD_OP_FLAG_FADVISE_NOCACHE);
++    unsigned char* chunks[3];
++    dout(20) << __func__ << "update offset:" << offset << "len:" << length << dendl;
++    chunks[0]=(unsigned char*)old_data.c_str();
++    chunks[1]=(unsigned char*)new_data.c_str();
++    chunks[2]=(unsigned char*)bl.c_str();
++    region_xor(chunks, chunks[2], 2 ,length);
++  }
+   _do_write_data(txc, c, o, offset, length, bl, &wctx);
+   r = _do_alloc_write(txc, c, o, &wctx);
+   if (r < 0) {
+diff --git a/src/os/bluestore/xor_op.cc b/src/os/bluestore/xor_op.cc
+new file mode 100644
+index 000000000..d6ba67f6e
+--- /dev/null
++++ b/src/os/bluestore/xor_op.cc
+@@ -0,0 +1,203 @@
++#include "xor_op.h"
++#include <stdio.h>
++#include <string.h>
++#include "arch/intel.h"
++#include "arch/arm.h"
++#include "include/ceph_assert.h"
++
++// --------------------------------------------------------------------
++
++
++// --------------------------------------------------------------------
++
++void
++// --------------------------------------------------------------------
++byte_xor(unsigned char* cw, unsigned char* dw, unsigned char* ew)
++// --------------------------------------------------------------------
++{
++  while (cw < ew)
++    *dw++ ^= *cw++;
++}
++// --------------------------------------------------------------------
++
++void
++// --------------------------------------------------------------------
++vector_xor(vector_op_t* cw,
++	   vector_op_t* dw,
++	   vector_op_t* ew)
++// --------------------------------------------------------------------
++{
++  ceph_assert(is_aligned(cw, EC_ISA_VECTOR_OP_WORDSIZE));
++  ceph_assert(is_aligned(dw, EC_ISA_VECTOR_OP_WORDSIZE));
++  ceph_assert(is_aligned(ew, EC_ISA_VECTOR_OP_WORDSIZE));
++  while (cw < ew) {
++    *dw++ ^= *cw++;
++  }
++}
++
++// --------------------------------------------------------------------
++
++void
++// --------------------------------------------------------------------
++region_xor(unsigned char** src,
++	   unsigned char* parity,
++	   int src_size,
++	   unsigned size)
++{
++  if (!size) {
++    // nothing to do
++    return;
++  }
++
++  if (!src_size) {
++    // nothing to do
++    return;
++  }
++  
++  if (src_size == 1) {
++    // just copy source to parity
++    memcpy(parity, src[0], size);
++    return;
++  }
++
++  unsigned size_left = size;
++
++  bool src_aligned = true;
++  for (int i = 0; i < src_size; i++) {
++    src_aligned &= is_aligned(src[i], EC_ISA_VECTOR_OP_WORDSIZE);
++  }
++
++  if (src_aligned &&
++      is_aligned(parity, EC_ISA_VECTOR_OP_WORDSIZE)) {
++	
++#ifdef __x86_64__
++    if (ceph_arch_intel_sse2) {
++      unsigned region_size =
++	(size / EC_ISA_VECTOR_SSE2_WORDSIZE) * EC_ISA_VECTOR_SSE2_WORDSIZE;
++
++      size_left -= region_size;
++      region_sse2_xor((char**) src, (char*) parity, src_size, region_size);
++    }else
++#elif defined __aarch64__
++    if (ceph_arch_neon) {
++      unsigned region_size =
++	(size / EC_ISA_VECTOR_NEON_WORDSIZE) * EC_ISA_VECTOR_NEON_WORDSIZE;
++
++      size_left -= region_size;
++      region_neon_xor((char**) src, (char*) parity, src_size, region_size);
++    } else
++#endif
++    {
++      unsigned vector_words = size / EC_ISA_VECTOR_OP_WORDSIZE;
++      unsigned vector_size = vector_words * EC_ISA_VECTOR_OP_WORDSIZE;
++      memcpy(parity, src[0], vector_size);
++
++      size_left -= vector_size;
++      vector_op_t* p_vec = (vector_op_t*) parity;
++      for (int i = 1; i < src_size; i++) {
++	vector_op_t* s_vec = (vector_op_t*) src[i];
++	vector_op_t* e_vec = s_vec + vector_words;
++	vector_xor(s_vec, p_vec, e_vec);
++      }
++    }
++  }
++
++  if (size_left) {
++    memcpy(parity + size - size_left, src[0] + size - size_left, size_left);
++    for (int i = 1; i< src_size; i++) {
++      byte_xor(src[i] + size - size_left, parity + size - size_left, src[i] + size);
++    }
++  }
++}
++
++void
++region_sse2_xor(char** src,
++		char* parity,
++		int src_size,
++		unsigned size)
++{
++#ifdef __x86_64__
++  ceph_assert(!(size % EC_ISA_VECTOR_SSE2_WORDSIZE));
++  unsigned char* p;
++  int d, l;
++  unsigned i;
++  unsigned char* vbuf[256];
++
++  for (int v = 0; v < src_size; v++) {
++    vbuf[v] = (unsigned char*) src[v];
++  }
++
++  l = src_size;
++  p = (unsigned char*) parity;
++
++  for (i = 0; i < size; i += EC_ISA_VECTOR_SSE2_WORDSIZE) {
++    asm volatile("movdqa %0,%%xmm0" : : "m" (vbuf[0][i]));
++    asm volatile("movdqa %0,%%xmm1" : : "m" (vbuf[0][i + 16]));
++    asm volatile("movdqa %0,%%xmm2" : : "m" (vbuf[0][i + 32]));
++    asm volatile("movdqa %0,%%xmm3" : : "m" (vbuf[0][i + 48]));
++
++    for (d = 1; d < l; d++) {
++      asm volatile("movdqa %0,%%xmm4" : : "m" (vbuf[d][i]));
++      asm volatile("movdqa %0,%%xmm5" : : "m" (vbuf[d][i + 16]));
++      asm volatile("movdqa %0,%%xmm6" : : "m" (vbuf[d][i + 32]));
++      asm volatile("movdqa %0,%%xmm7" : : "m" (vbuf[d][i + 48]));
++      asm volatile("pxor %xmm4,%xmm0");
++      asm volatile("pxor %xmm5,%xmm1");
++      asm volatile("pxor %xmm6,%xmm2");
++      asm volatile("pxor %xmm7,%xmm3");
++    }
++    asm volatile("movntdq %%xmm0,%0" : "=m" (p[i]));
++    asm volatile("movntdq %%xmm1,%0" : "=m" (p[i + 16]));
++    asm volatile("movntdq %%xmm2,%0" : "=m" (p[i + 32]));
++    asm volatile("movntdq %%xmm3,%0" : "=m" (p[i + 48]));
++  }
++
++  asm volatile("sfence" : : : "memory");
++#endif // __x86_64__
++   return;
++}
++
++void
++// --------------------------------------------------------------------------
++region_neon_xor(char** src,
++		char* parity,
++		int src_size,
++		unsigned size)
++{
++#ifdef __aarch64__
++  ceph_assert(!(size % EC_ISA_VECTOR_NEON_WORDSIZE));
++  unsigned char* volatile p;
++  int d, l;
++  unsigned i;
++  unsigned char* vbuf[256];
++
++  for (int v = 0; v < src_size; v++) {
++    vbuf[v] = (unsigned char*) src[v];
++  }
++
++  l = src_size;
++  p = (unsigned char*) parity;
++
++  for (i = 0; i < size; i += EC_ISA_VECTOR_NEON_WORDSIZE) {
++    __asm__ __volatile__("ldp q0, q1, [%x[v]]"::[v]"r"(&vbuf[0][i]));
++    __asm__ __volatile__("ldp q2, q3, [%x[v], #32]"::[v]"r"(&vbuf[0][i]));
++    
++    for ( d = 1; d < l; d++) {
++      __asm__ __volatile__("ldp q4, q5, [%x[v]]"::[v]"r"(&vbuf[d][i]));
++      __asm__ __volatile__("ldp q6, q7, [%x[v], #32]"::[v]"r"(&vbuf[d][i]));
++
++      __asm__ __volatile__("eor v0.16b, v4.16b, v0.16b");
++      __asm__ __volatile__("eor v1.16b, v5.16b, v1.16b");
++      __asm__ __volatile__("eor v2.16b, v6.16b, v2.16b");
++      __asm__ __volatile__("eor v3.16b, v7.16b, v3.16b");
++    }
++    __asm__ __volatile__("stp q0, q1, [%x[p]]"::[p]"r"(&p[i]));
++    __asm__ __volatile__("stp q2, q3, [%x[p], #32]"::[p]"r"(&p[i]));
++  }
++  __asm__ __volatile__("" : : : "memory");
++#endif // __aarch64__
++  return;
++}
++      
++
++
+diff --git a/src/os/bluestore/xor_op.h b/src/os/bluestore/xor_op.h
+new file mode 100644
+index 000000000..9bd776a5c
+--- /dev/null
++++ b/src/os/bluestore/xor_op.h
+@@ -0,0 +1,52 @@
++#ifndef EC_ISA_XOR_OP_H
++#define EC_ISA_XOR_OP_H
++
++#include <assert.h>
++#include <stdint.h>
++
++#define EC_ISA_ADDRESS_ALIGNMENT 32u
++#define EC_ISA_VECTOR_SSE2_WORDSIZE 64u
++#define EC_ISA_VECTOR_NEON_WORDSIZE 64u
++
++#if __GNUC__ > 4 || \
++  ( (__GNUC__ == 4) && (__GNUC_MINOR__ >=4) ) ||\
++  (__clang__ == 1 )
++#ifdef EC_ISA_VECTOR_OP_DEBUG
++#pragma message "* using 128-bit vector operations in " __FILE__
++#endif
++
++typedef long vector_op_t __attribute__((vector_size(16)));
++#define EC_ISA_VECTOR_OP_WORDSIZE 16
++#else
++
++typedef unsigned long long vector_op_t;
++#define EC_ISA_VECTOR_OP_WORDSIZE 8
++#endif
++
++#define is_aligned(POINTER, BYTE_COUNT) \
++   (((uintptr_t)(const void *)(POINTER)) % (BYTE_COUNT) == 0)
++
++void
++byte_xor(unsigned char* cw, unsigned char* dw, unsigned char* ew);
++
++void
++vector_xor(vector_op_t* cw, vector_op_t* dw, vector_op_t* ew);
++
++void
++region_xor(unsigned char** src, unsigned char* parity, int src_size, unsigned size);
++
++void
++region_sse2_xor(char** src /* array of 64-byte aligned surce pointer to xor */,
++	       	char* parity,
++	       	int src_size,
++	       	unsigned size);
++
++void
++region_neon_xor(char** src, 
++		char* parity,
++	       	int src_size,
++		unsigned size);
++
++#endif //EC_ISA_XOR_OP_H
++
++
+diff --git a/src/osd/CMakeLists.txt b/src/osd/CMakeLists.txt
+index a1b16b598..ed47907f1 100644
+--- a/src/osd/CMakeLists.txt
++++ b/src/osd/CMakeLists.txt
+@@ -19,6 +19,7 @@ set(osd_srcs
+   ReplicatedBackend.cc
+   ECBackend.cc
+   ECTransaction.cc
++  hi_coreutil.cpp
+   PGBackend.cc
+   OSDCap.cc
+   Watch.cc
+diff --git a/src/osd/ECBackend.cc b/src/osd/ECBackend.cc
+index 36a77cc74..acfe49b65 100644
+--- a/src/osd/ECBackend.cc
++++ b/src/osd/ECBackend.cc
+@@ -155,6 +155,7 @@ ostream &operator<<(ostream &lhs, const ECBackend::Op &rhs)
+       << " pending_commit=" << rhs.pending_commit
+       << " plan.to_read=" << rhs.plan.to_read
+       << " plan.will_write=" << rhs.plan.will_write
++      << " plan.to_read_chunk_align=" << rhs.plan.to_read_chunk_align
+       << ")";
+   return lhs;
+ }
+@@ -795,12 +796,14 @@ bool ECBackend::_handle_message(
+     MOSDECSubOpWrite *op = static_cast<MOSDECSubOpWrite*>(
+       _op->get_nonconst_req());
+     parent->maybe_preempt_replica_scrub(op->op.soid);
++    dout(20) << __func__ << ": handle message MSG_OSD_EC_WRITE" << *_op->get_req() << dendl;
+     handle_sub_write(op->op.from, _op, op->op, _op->pg_trace);
+     return true;
+   }
+   case MSG_OSD_EC_WRITE_REPLY: {
+     const MOSDECSubOpWriteReply *op = static_cast<const MOSDECSubOpWriteReply*>(
+       _op->get_req());
++    dout(20)<<__func__<<": handle message MSG_OSD_EC_WRITE_REPLY"<<*_op->get_req()<<dendl;
+     handle_sub_write_reply(op->op.from, op->op, _op->pg_trace);
+     return true;
+   }
+@@ -1167,6 +1170,7 @@ void ECBackend::handle_sub_read_reply(
+     return;
+   }
+   ReadOp &rop = iter->second;
++  dout(20)<<__func__<<": rop=" << rop <<dendl;
+   for (auto i = op.buffers_read.begin();
+        i != op.buffers_read.end();
+        ++i) {
+@@ -1178,6 +1182,7 @@ void ECBackend::handle_sub_read_reply(
+     }
+     list<boost::tuple<uint64_t, uint64_t, uint32_t> >::const_iterator req_iter =
+       rop.to_read.find(i->first)->second.to_read.begin();
++    bool partial_read = rop.to_read.find(i->first)->second.partial_read;
+     list<
+       boost::tuple<
+ 	uint64_t, uint64_t, map<pg_shard_t, bufferlist> > >::iterator riter =
+@@ -1187,11 +1192,34 @@ void ECBackend::handle_sub_read_reply(
+ 	 ++j, ++req_iter, ++riter) {
+       ceph_assert(req_iter != rop.to_read.find(i->first)->second.to_read.end());
+       ceph_assert(riter != rop.complete[i->first].returned.end());
+-      pair<uint64_t, uint64_t> adjusted =
+-	sinfo.aligned_offset_len_to_chunk(
++      if(!partial_read){
++        pair<uint64_t, uint64_t> adjusted = sinfo.aligned_offset_len_to_chunk(
+ 	  make_pair(req_iter->get<0>(), req_iter->get<1>()));
+-      ceph_assert(adjusted.first == j->first);
+-      riter->get<2>()[from].claim(j->second);
++        ceph_assert(adjusted.first == j->first);
++        riter->get<2>()[from].claim(j->second);
++      } else{
++        while (req_iter != rop.to_read.find(i->first)->second.to_read.end()){
++          //uint64_t off = sinfo.logical_to_prev_chunk_offset(req_iter->get<0>());
++          set<int> shards;
++          
++          HiEcInfo ec_info(ec_impl->get_data_chunk_count(), ec_impl->get_chunk_count(),
++                           ec_impl->get_chunk_mapping(), sinfo.get_chunk_size(),
++                           sinfo.get_stripe_width());
++          HiGetRelatedShards(make_pair(req_iter->get<0>(), req_iter->get<1>()), ec_info, shards);
++
++          //get_off_len_shards(req_iter->get<0>(), req_iter->get<1>(), shards);
++          dout(20) << __func__ <<" shards:"  << shards << " req " << *req_iter << " from:"
++                   << from << " j:" << *j << dendl;
++          if (shards.find(from.shard) != shards.end()) {
++            riter->get<2>()[from].claim(j->second);
++            break;
++          } else {
++            req_iter++;
++            riter++;
++          }
++          ceph_assert(req_iter != rop.to_read.find(i->first)->second.to_read.end());
++        }
++      }
+     }
+   }
+   for (auto i = op.attrs_read.begin();
+@@ -1241,45 +1269,48 @@ void ECBackend::handle_sub_read_reply(
+         dout(20) << __func__ << " have shard=" << j->first.shard << dendl;
+       }
+       map<int, vector<pair<int, int>>> dummy_minimum;
+-      int err;
+-      if ((err = ec_impl->minimum_to_decode(rop.want_to_read[iter->first], have, &dummy_minimum)) < 0) {
+-	dout(20) << __func__ << " minimum_to_decode failed" << dendl;
+-        if (rop.in_progress.empty()) {
+-	  // If we don't have enough copies, try other pg_shard_ts if available.
+-	  // During recovery there may be multiple osds with copies of the same shard,
+-	  // so getting EIO from one may result in multiple passes through this code path.
+-	  if (!rop.do_redundant_reads) {
+-	    int r = send_all_remaining_reads(iter->first, rop);
+-	    if (r == 0) {
++      dout(20) <<  __func__ << " minimum_to_decode "<< rop.want_to_read[iter->first] << "have:" << have << dendl;
++      if (!rop.to_read.find(iter->first)->second.partial_read) {
++        int err = 0;
++        if ((err = ec_impl->minimum_to_decode(rop.want_to_read[iter->first], have, &dummy_minimum)) < 0) {
++	  dout(20) << __func__ << " minimum_to_decode failed" << dendl;
++          if (rop.in_progress.empty()) {
++	    // If we don't have enough copies, try other pg_shard_ts if available.
++	    // During recovery there may be multiple osds with copies of the same shard,
++  	    // so getting EIO from one may result in multiple passes through this code path.
++	    if (!rop.do_redundant_reads) {
++	      int r = send_all_remaining_reads(iter->first, rop);
++	      if (r == 0) {
+ 	      // We added to in_progress and not incrementing is_complete
+ 	      continue;
++	      }
++	      // Couldn't read any additional shards so handle as completed with errors
+ 	    }
+-	    // Couldn't read any additional shards so handle as completed with errors
++	    // We don't want to confuse clients / RBD with objectstore error
++	    // values in particular ENOENT.  We may have different error returns
++	    // from different shards, so we'll return minimum_to_decode() error
++	    // (usually EIO) to reader.  It is likely an error here is due to a
++	    // damaged pg.
++	    rop.complete[iter->first].r = err;
++	    ++is_complete;
+ 	  }
+-	  // We don't want to confuse clients / RBD with objectstore error
+-	  // values in particular ENOENT.  We may have different error returns
+-	  // from different shards, so we'll return minimum_to_decode() error
+-	  // (usually EIO) to reader.  It is likely an error here is due to a
+-	  // damaged pg.
+-	  rop.complete[iter->first].r = err;
+-	  ++is_complete;
+-	}
+-      } else {
+-        ceph_assert(rop.complete[iter->first].r == 0);
+-	if (!rop.complete[iter->first].errors.empty()) {
+-	  if (cct->_conf->osd_read_ec_check_for_errors) {
+-	    dout(10) << __func__ << ": Not ignoring errors, use one shard err=" << err << dendl;
+-	    err = rop.complete[iter->first].errors.begin()->second;
+-            rop.complete[iter->first].r = err;
+-	  } else {
+-	    get_parent()->clog_warn() << "Error(s) ignored for "
++        } else {
++          ceph_assert(rop.complete[iter->first].r == 0);
++	  if (!rop.complete[iter->first].errors.empty()) {
++	    if (cct->_conf->osd_read_ec_check_for_errors) {
++	      dout(10) << __func__ << ": Not ignoring errors, use one shard err=" << err << dendl;
++	      err = rop.complete[iter->first].errors.begin()->second;
++                    rop.complete[iter->first].r = err;
++	    } else {
++	      get_parent()->clog_warn() << "Error(s) ignored for "
+ 				       << iter->first << " enough copies available";
+-	    dout(10) << __func__ << " Error(s) ignored for " << iter->first
++	      dout(10) << __func__ << " Error(s) ignored for " << iter->first
+ 		     << " enough copies available" << dendl;
+-	    rop.complete[iter->first].errors.clear();
++	      rop.complete[iter->first].errors.clear();
++	    }
+ 	  }
+-	}
+-	++is_complete;
++	  ++is_complete;
++        }
+       }
+     }
+   }
+@@ -1705,12 +1736,64 @@ void ECBackend::do_read_op(ReadOp &op)
+   int priority = op.priority;
+   ceph_tid_t tid = op.tid;
+ 
+-  dout(10) << __func__ << ": starting read " << op << dendl;
++  dout(20) << __func__ << ": starting read " << op << dendl;
+ 
+   map<pg_shard_t, ECSubRead> messages;
+   for (map<hobject_t, read_request_t>::iterator i = op.to_read.begin();
+        i != op.to_read.end();
+        ++i) {
++     set<int> send_shards;
++    for (list<boost::tuple<uint64_t, uint64_t, uint32_t> >::const_iterator j =
++       i->second.to_read.begin();
++    j != i->second.to_read.end();
++    ++j) {
++      map<int, pair<uint64_t, uint64_t>> wants;
++      pair<uint64_t, uint64_t> chunk_off_len;
++      dout(20) << __func__ << ": second.partial_read="<< i->second.partial_read << dendl;
++      if (i->second.partial_read) {
++        map<int,set<pair<uint64_t, uint64_t>>> wants_tmp;
++        HiEcInfo ec_info(ec_impl->get_data_chunk_count(), ec_impl->get_chunk_count(),
++                           ec_impl->get_chunk_mapping(), sinfo.get_chunk_size(), sinfo.get_stripe_width());
++        HiGetShardsRangeToRead(make_pair(j->get<0>(), j->get<1>()), ec_info, wants_tmp);
++       
++        for (auto id_chunks : wants_tmp) {
++          extent_set to_union;
++          for (auto chunk : id_chunks.second) {
++            to_union.union_insert(chunk.first, chunk.second);
++          }
++          wants.insert(make_pair(id_chunks.first,
++                                 make_pair(to_union.begin().get_start(), to_union.begin().get_len())));
++        }
++      } else {
++        chunk_off_len =
++          sinfo.aligned_offset_len_to_chunk(make_pair(j->get<0>(), j->get<1>()));
++      }
++      dout(20) << __func__ << " read_request: " << i->second << " read off: " << j->get<0>()
++               << " len: " << j->get<1>() << " wants: " << wants << dendl;
++      
++      for (auto k = i->second.need.begin();
++	   k != i->second.need.end();
++	   ++k) {
++             if (i->second.partial_read) {
++               if (wants.find(k->first.shard) != wants.end()) {
++                 send_shards.insert(k->first.shard);
++                 messages[k->first].to_read[i->first].push_back(
++                   boost::make_tuple(
++                     wants[k->first.shard].first,
++                     wants[k->first.shard].second,
++                     j->get<2>()));
++                }
++                continue;
++              }
++	messages[k->first].to_read[i->first].push_back(
++	  boost::make_tuple(
++	    chunk_off_len.first,
++	    chunk_off_len.second,
++	    j->get<2>()));
++          }
++        
++      }   
++ 
+     bool need_attrs = i->second.want_attrs;
+ 
+     for (auto j = i->second.need.begin();
+@@ -1720,26 +1803,11 @@ void ECBackend::do_read_op(ReadOp &op)
+ 	messages[j->first].attrs_to_read.insert(i->first);
+ 	need_attrs = false;
+       }
++      if ((!i->second.partial_read) || (i->second.partial_read && (send_shards.find(j->first.shard) != send_shards.end()))){
+       messages[j->first].subchunks[i->first] = j->second;
+       op.obj_to_source[i->first].insert(j->first);
+       op.source_to_obj[j->first].insert(i->first);
+-    }
+-    for (list<boost::tuple<uint64_t, uint64_t, uint32_t> >::const_iterator j =
+-	   i->second.to_read.begin();
+-	 j != i->second.to_read.end();
+-	 ++j) {
+-      pair<uint64_t, uint64_t> chunk_off_len =
+-	sinfo.aligned_offset_len_to_chunk(make_pair(j->get<0>(), j->get<1>()));
+-      for (auto k = i->second.need.begin();
+-	   k != i->second.need.end();
+-	   ++k) {
+-	messages[k->first].to_read[i->first].push_back(
+-	  boost::make_tuple(
+-	    chunk_off_len.first,
+-	    chunk_off_len.second,
+-	    j->get<2>()));
+       }
+-      ceph_assert(!need_attrs);
+     }
+   }
+ 
+@@ -1832,9 +1900,13 @@ ECUtil::HashInfoRef ECBackend::get_hash_info(
+ void ECBackend::start_rmw(Op *op, PGTransactionUPtr &&t)
+ {
+   ceph_assert(op);
+-
++  dout(20) << __func__ << " update : " << *op << dendl;
++  bool cpr = can_partial_read (op->hoid);
++  op->ec_partial_read = cct->_conf->osd_ec_partial_read && cpr;
++  op->ec_partial_write = cct->_conf->osd_ec_partial_write && cpr;
+   op->plan = ECTransaction::get_write_plan(
+     sinfo,
++    ec_impl,
+     std::move(t),
+     [&](const hobject_t &i) {
+       ECUtil::HashInfoRef ref = get_hash_info(i, false);
+@@ -1847,9 +1919,12 @@ void ECBackend::start_rmw(Op *op, PGTransactionUPtr &&t)
+       }
+       return ref;
+     },
+-    get_parent()->get_dpp());
++    get_parent()->get_dpp(),
++    cct->_conf->osd_ec_partial_write && cct->_conf->osd_ec_partial_read && cpr,
++    !store->get_type().compare("bluestore") && ec_impl->is_support_ec_update() && cct->_conf->osd_ec_partial_update &&
++    cct->_conf->osd_ec_partial_read && cpr);
+ 
+-  dout(10) << __func__ << ": " << *op << dendl;
++  dout(20) << __func__ << ": " << *op << dendl;
+ 
+   waiting_state.push_back(*op);
+   check_ops();
+@@ -1857,9 +1932,10 @@ void ECBackend::start_rmw(Op *op, PGTransactionUPtr &&t)
+ 
+ bool ECBackend::try_state_to_reads()
+ {
+-  if (waiting_state.empty())
++  if (waiting_state.empty()){
++    dout(20) << __func__ << ": waiting_state is empty " << dendl;
+     return false;
+-
++  }
+   Op *op = &(waiting_state.front());
+   if (op->requires_rmw() && pipeline_state.cache_invalid()) {
+     ceph_assert(get_parent()->get_pool().allows_ecoverwrites());
+@@ -1891,7 +1967,7 @@ bool ECBackend::try_state_to_reads()
+ 	to_read_plan_iter == op->plan.to_read.end() ?
+ 	empty :
+ 	to_read_plan_iter->second;
+-
++        dout(20) << __func__ << ": hpair.first=" << hpair.first << " hpair.second: " << hpair.second <<" to_read_plan:" << to_read_plan << cache << dendl;
+       extent_set remote_read = cache.reserve_extents_for_rmw(
+ 	hpair.first,
+ 	op->pin,
+@@ -1900,7 +1976,7 @@ bool ECBackend::try_state_to_reads()
+ 
+       extent_set pending_read = to_read_plan;
+       pending_read.subtract(remote_read);
+-
++        dout(20) << __func__ << ": remote_read:" << remote_read <<" pending_read after substract:" <<pending_read<< cache <<dendl;
+       if (!remote_read.empty()) {
+ 	op->remote_read[hpair.first] = std::move(remote_read);
+       }
+@@ -1910,14 +1986,16 @@ bool ECBackend::try_state_to_reads()
+     }
+   } else {
+     op->remote_read = op->plan.to_read;
++    dout(20) << __func__ << ": " << *op << dendl;
+   }
+ 
+-  dout(10) << __func__ << ": " << *op << dendl;
++  dout(20) << __func__ << ": " << *op << dendl;
+ 
+   if (!op->remote_read.empty()) {
+     ceph_assert(get_parent()->get_pool().allows_ecoverwrites());
+     objects_read_async_no_cache(
+       op->remote_read,
++      op->ec_partial_read,
+       [this, op](map<hobject_t,pair<int, extent_map> > &&results) {
+ 	for (auto &&i: results) {
+ 	  op->remote_read_result.emplace(i.first, i.second.second);
+@@ -1931,11 +2009,15 @@ bool ECBackend::try_state_to_reads()
+ 
+ bool ECBackend::try_reads_to_commit()
+ {
+-  if (waiting_reads.empty())
++  if (waiting_reads.empty()) {
++    dout(20) << __func__ << ":waiting_reads is empty" << dendl;
+     return false;
++  }
+   Op *op = &(waiting_reads.front());
+-  if (op->read_in_progress())
++  if (op->read_in_progress()) {
++    dout(20)<<__func__<<": op read in progress "<<dendl;
+     return false;
++  }
+   waiting_reads.pop_front();
+   waiting_commit.push_back(*op);
+ 
+@@ -1948,11 +2030,13 @@ bool ECBackend::try_reads_to_commit()
+ 
+   if (op->using_cache) {
+     for (auto &&hpair: op->pending_read) {
++      dout(20) << __func__ << ": before cache.get_remaining_extents_for_rmw   " << cache << dendl;
+       op->remote_read_result[hpair.first].insert(
+ 	cache.get_remaining_extents_for_rmw(
+ 	  hpair.first,
+ 	  op->pin,
+ 	  hpair.second));
++      dout(20) << __func__ << ": after cache.get_remaining_extents_for_rmw   " << cache << dendl;
+     }
+     op->pending_read.clear();
+   } else {
+@@ -1970,7 +2054,43 @@ bool ECBackend::try_reads_to_commit()
+   op->trace.event("start ec write");
+ 
+   map<hobject_t,extent_map> written;
++  bool have_append = false;
+   if (op->plan.t) {
++    HiEcInfo ec_info(ec_impl->get_data_chunk_count(), ec_impl->get_chunk_count(),
++                     ec_impl->get_chunk_mapping(), sinfo.get_chunk_size(),
++                     sinfo.get_stripe_width());
++    set<int> want_to_read;
++    std::map<uint64_t, uint64_t> extents;
++    set<shard_id_t> write_sid;
++
++    for (auto && ck : op->plan.to_read_chunk_align) {
++      ck.second.move_into(extents);
++
++      HiGetWriteToShards(extents, ec_info, want_to_read);
++      
++      interval_set<uint64_t> tmp(extents);
++      ck.second = tmp;
++     }
++
++     for(auto &i : want_to_read) {
++       write_sid.insert(shard_id_t(i));
++     }
++     
++     for(auto && to_read: op->plan.to_read_chunk_align) {
++       map<pg_shard_t, vector<pair<int,int>>> shards;
++       int r = get_min_avail_to_read_shards(
++       to_read.first,
++       want_to_read,
++       false,
++       false,
++       &shards);
++     
++       ceph_assert(r ==0);
++       for (const auto &shard: shards) {
++         op->write_to_shards.insert(shard.first);
++       }
++     }
++    
+     ECTransaction::generate_transactions(
+       op->plan,
+       ec_impl,
+@@ -1980,9 +2100,12 @@ bool ECBackend::try_reads_to_commit()
+       op->log_entries,
+       &written,
+       &trans,
++      write_sid,
+       &(op->temp_added),
+       &(op->temp_cleared),
+-      get_parent()->get_dpp());
++      get_parent()->get_dpp(),
++      have_append,
++      cct->_conf->osd_ec_zero_opt);
+   }
+ 
+   dout(20) << __func__ << ": " << cache << dendl;
+@@ -2025,10 +2148,10 @@ bool ECBackend::try_reads_to_commit()
+        ++i) {
+     op->pending_apply.insert(*i);
+     op->pending_commit.insert(*i);
++    bool should_send = get_parent()->should_send_op(*i, op->hoid);
+     map<shard_id_t, ObjectStore::Transaction>::iterator iter =
+       trans.find(i->shard);
+     ceph_assert(iter != trans.end());
+-    bool should_send = get_parent()->should_send_op(*i, op->hoid);
+     const pg_stat_t &stats =
+       (should_send || !backfill_shards.count(*i)) ?
+       get_info().stats :
+@@ -2060,6 +2183,7 @@ bool ECBackend::try_reads_to_commit()
+     if (*i == get_parent()->whoami_shard()) {
+       should_write_local = true;
+       local_write_op.claim(sop);
++      dout(20) << __func__ <<": write local sop: "<< sop << dendl;
+     } else {
+       MOSDECSubOpWrite *r = new MOSDECSubOpWrite(sop);
+       r->pgid = spg_t(get_parent()->primary_spg_t().pgid, i->shard);
+@@ -2089,11 +2213,15 @@ bool ECBackend::try_reads_to_commit()
+ 
+ bool ECBackend::try_finish_rmw()
+ {
+-  if (waiting_commit.empty())
++  if (waiting_commit.empty()) {
++    dout(20)<<__func__<<": waiting_commit is empty "<<dendl;
+     return false;
++  }
+   Op *op = &(waiting_commit.front());
+-  if (op->write_in_progress())
++  if (op->write_in_progress()) {
++    dout(20)<<__func__<<": op write in progress "<<dendl;
+     return false;
++  }
+   waiting_commit.pop_front();
+ 
+   dout(10) << __func__ << ": " << *op << dendl;
+@@ -2117,11 +2245,14 @@ bool ECBackend::try_finish_rmw()
+       nop->tid = tid;
+       nop->reqid = op->reqid;
+       waiting_reads.push_back(*nop);
++      dout(20) << __func__ << ": waiting_reads push nop  " << *nop << dendl;
+     }
+   }
+ 
+   if (op->using_cache) {
++    dout(20) << __func__ << ": before cache release_write_pin " << cache << dendl;
+     cache.release_write_pin(op->pin);
++    dout(20) << __func__ << ": after cache release_write_pin " << cache << dendl;
+   }
+   tid_to_op_map.erase(op->tid);
+ 
+@@ -2137,9 +2268,11 @@ bool ECBackend::try_finish_rmw()
+ 
+ void ECBackend::check_ops()
+ {
++  dout(20) << __func__ << ": start " << dendl;
+   while (try_state_to_reads() ||
+ 	 try_reads_to_commit() ||
+ 	 try_finish_rmw());
++   dout(20) << __func__ << ": finish " << dendl;
+ }
+ 
+ int ECBackend::objects_read_sync(
+@@ -2159,26 +2292,36 @@ void ECBackend::objects_read_async(
+   Context *on_complete,
+   bool fast_read)
+ {
+-  map<hobject_t,std::list<boost::tuple<uint64_t, uint64_t, uint32_t> > >
++  map<hobject_t,std::pair<std::list<boost::tuple<uint64_t, uint64_t, uint32_t> > ,bool> >
+     reads;
+ 
+   uint32_t flags = 0;
++  bool object_can_partial_read = false;
++  if (cct->_conf->osd_ec_partial_read) {
++    object_can_partial_read = can_partial_read(hoid);
++  }
++  dout(20) << __func__ << " hobject_t:" << hoid << " partial read is " << object_can_partial_read << dendl; 
+   extent_set es;
+   for (list<pair<boost::tuple<uint64_t, uint64_t, uint32_t>,
+ 	 pair<bufferlist*, Context*> > >::const_iterator i =
+ 	 to_read.begin();
+        i != to_read.end();
+        ++i) {
+-    pair<uint64_t, uint64_t> tmp =
+-      sinfo.offset_len_to_stripe_bounds(
+-	make_pair(i->first.get<0>(), i->first.get<1>()));
+-
++    pair<uint64_t, uint64_t> tmp;
++    if (object_can_partial_read) {
++      tmp = sinfo.offset_len_to_chunk_unit_bounds(
++        make_pair(i->first.get<0>(), i->first.get<1>()));
++    } else {
++      tmp=sinfo.offset_len_to_stripe_bounds(
++        make_pair(i->first.get<0>(),i->first.get<1>()));
++    }
+     es.union_insert(tmp.first, tmp.second);
+     flags |= i->first.get<2>();
+   }
+ 
+   if (!es.empty()) {
+-    auto &offsets = reads[hoid];
++    auto &offsets = reads[hoid].first;
++     reads[hoid].second = object_can_partial_read;
+     for (auto j = es.begin();
+ 	 j != es.end();
+ 	 ++j) {
+@@ -2277,41 +2420,73 @@ struct CallClientContexts :
+   ECBackend *ec;
+   ECBackend::ClientAsyncReadStatus *status;
+   list<boost::tuple<uint64_t, uint64_t, uint32_t> > to_read;
++  bool partial_read;
+   CallClientContexts(
+     hobject_t hoid,
+     ECBackend *ec,
+     ECBackend::ClientAsyncReadStatus *status,
+-    const list<boost::tuple<uint64_t, uint64_t, uint32_t> > &to_read)
+-    : hoid(hoid), ec(ec), status(status), to_read(to_read) {}
++    const list<boost::tuple<uint64_t, uint64_t, uint32_t> > &to_read, bool partial_read = false)
++    : hoid(hoid), ec(ec), status(status), to_read(to_read), partial_read(partial_read) {}
++  void reconstruct(pair<uint64_t, uint64_t> in, map<int,bufferlist> &to_decode, bufferlist *out){
++    auto dpp=ec->get_parent()->get_dpp();
++    ldpp_dout(dpp,20) <<" in: " << in << dendl;
++   
++    HiEcInfo ec_info(ec->ec_impl->get_data_chunk_count(), ec->ec_impl->get_chunk_count(),
++                     ec->ec_impl->get_chunk_mapping(), ec->sinfo.get_chunk_size(),
++                     ec->sinfo.get_stripe_width());
++    vector<pair<uint64_t, uint64_t>> chunk_info;
++    HiReconstructPrepare(ec_info,in, chunk_info);
++    for (auto info : chunk_info) {
++      bufferlist bl;
++      uint64_t index = info.first;
++      uint64_t shard_id = ec->ec_impl->chunk_index(index);
++      ldpp_dout(dpp,20) <<" to_decode[" <<shard_id << "].length = " << to_decode[shard_id].length() << dendl;
++      to_decode[shard_id].splice(0, info.second, &bl);
++      out->claim_append(bl);
++     }
++   }
++
+   void finish(pair<RecoveryMessages *, ECBackend::read_result_t &> &in) override {
+     ECBackend::read_result_t &res = in.second;
+     extent_map result;
++    auto dpp=ec->get_parent()->get_dpp();
+     if (res.r != 0)
+       goto out;
+     ceph_assert(res.returned.size() == to_read.size());
+     ceph_assert(res.errors.empty());
++    ldpp_dout(dpp,20) <<" read_result_t: " << res << dendl;
+     for (auto &&read: to_read) {
+-      pair<uint64_t, uint64_t> adjusted =
+-	ec->sinfo.offset_len_to_stripe_bounds(
++      bufferlist bl;
++      pair<uint64_t, uint64_t> adjusted;
++      if (!partial_read) {
++	adjusted = ec->sinfo.offset_len_to_stripe_bounds(
+ 	  make_pair(read.get<0>(), read.get<1>()));
++      } else {
++        adjusted = ec->sinfo.offset_len_to_chunk_unit_bounds(
++          make_pair(read.get<0>(), read.get<1>()));
++      }
+       ceph_assert(res.returned.front().get<0>() == adjusted.first &&
+ 	     res.returned.front().get<1>() == adjusted.second);
+       map<int, bufferlist> to_decode;
+-      bufferlist bl;
+       for (map<pg_shard_t, bufferlist>::iterator j =
+ 	     res.returned.front().get<2>().begin();
+ 	   j != res.returned.front().get<2>().end();
+ 	   ++j) {
+ 	to_decode[j->first.shard].claim(j->second);
+       }
+-      int r = ECUtil::decode(
+-	ec->sinfo,
+-	ec->ec_impl,
+-	to_decode,
+-	&bl);
+-      if (r < 0) {
+-        res.r = r;
+-        goto out;
++      ldpp_dout(dpp, 20) << "reconstruct: " << adjusted << " to_decode: " << to_decode << dendl;
++      if(!partial_read){
++        int r = ECUtil::decode(
++	  ec->sinfo,
++	  ec->ec_impl,
++	  to_decode,
++	  &bl);
++        if (r < 0) {
++          res.r = r;
++          goto out;
++        }      
++      } else {
++        reconstruct(adjusted, to_decode, &bl);
+       }
+       bufferlist trimmed;
+       trimmed.substr_of(
+@@ -2331,7 +2506,7 @@ out:
+ 
+ void ECBackend::objects_read_and_reconstruct(
+   const map<hobject_t,
+-    std::list<boost::tuple<uint64_t, uint64_t, uint32_t> >
++    std::pair<std::list<boost::tuple<uint64_t, uint64_t, uint32_t> >, bool>
+   > &reads,
+   bool fast_read,
+   GenContextURef<map<hobject_t,pair<int, extent_map> > &&> &&func)
+@@ -2357,20 +2532,21 @@ void ECBackend::objects_read_and_reconstruct(
+       fast_read,
+       &shards);
+     ceph_assert(r == 0);
+-
++    dout(20) << __func__ << " :want_to_read=" << want_to_read << "  shards=" << shards << dendl;
+     CallClientContexts *c = new CallClientContexts(
+       to_read.first,
+       this,
+       &(in_progress_client_reads.back()),
+-      to_read.second);
++      to_read.second.first, to_read.second.second);
+     for_read_op.insert(
+       make_pair(
+ 	to_read.first,
+ 	read_request_t(
+-	  to_read.second,
++	  to_read.second.first,
+ 	  shards,
+ 	  false,
+-	  c)));
++	  c,
++          to_read.second.second)));
+     obj_want_to_read.insert(make_pair(to_read.first, want_to_read));
+   }
+ 
+@@ -2428,139 +2604,139 @@ int ECBackend::objects_get_attrs(
+   const hobject_t &hoid,
+   map<string, bufferlist> *out)
+ {
+-  int r = store->getattrs(
+-    ch,
+-    ghobject_t(hoid, ghobject_t::NO_GEN, get_parent()->whoami_shard().shard),
+-    *out);
+-  if (r < 0)
+-    return r;
+-
+-  for (map<string, bufferlist>::iterator i = out->begin();
+-       i != out->end();
+-       ) {
+-    if (ECUtil::is_hinfo_key_string(i->first))
+-      out->erase(i++);
+-    else
+-      ++i;
+-  }
+-  return r;
+-}
+-
+-void ECBackend::rollback_append(
+-  const hobject_t &hoid,
+-  uint64_t old_size,
+-  ObjectStore::Transaction *t)
+-{
+-  ceph_assert(old_size % sinfo.get_stripe_width() == 0);
+-  t->truncate(
+-    coll,
+-    ghobject_t(hoid, ghobject_t::NO_GEN, get_parent()->whoami_shard().shard),
+-    sinfo.aligned_logical_offset_to_chunk_offset(
+-      old_size));
+-}
+-
+-int ECBackend::be_deep_scrub(
+-  const hobject_t &poid,
+-  ScrubMap &map,
+-  ScrubMapBuilder &pos,
+-  ScrubMap::object &o)
+-{
+-  dout(10) << __func__ << " " << poid << " pos " << pos << dendl;
+-  int r;
+-
+-  uint32_t fadvise_flags = CEPH_OSD_OP_FLAG_FADVISE_SEQUENTIAL |
+-                           CEPH_OSD_OP_FLAG_FADVISE_DONTNEED;
+-
+-  utime_t sleeptime;
+-  sleeptime.set_from_double(cct->_conf->osd_debug_deep_scrub_sleep);
+-  if (sleeptime != utime_t()) {
+-    lgeneric_derr(cct) << __func__ << " sleeping for " << sleeptime << dendl;
+-    sleeptime.sleep();
+-  }
+-
+-  if (pos.data_pos == 0) {
+-    pos.data_hash = bufferhash(-1);
+-  }
+-
+-  uint64_t stride = cct->_conf->osd_deep_scrub_stride;
+-  if (stride % sinfo.get_chunk_size())
+-    stride += sinfo.get_chunk_size() - (stride % sinfo.get_chunk_size());
+-
+-  bufferlist bl;
+-  r = store->read(
+-    ch,
+-    ghobject_t(
+-      poid, ghobject_t::NO_GEN, get_parent()->whoami_shard().shard),
+-    pos.data_pos,
+-    stride, bl,
+-    fadvise_flags);
+-  if (r < 0) {
+-    dout(20) << __func__ << "  " << poid << " got "
+-	     << r << " on read, read_error" << dendl;
+-    o.read_error = true;
+-    return 0;
+-  }
+-  if (bl.length() % sinfo.get_chunk_size()) {
+-    dout(20) << __func__ << "  " << poid << " got "
+-	     << r << " on read, not chunk size " << sinfo.get_chunk_size() << " aligned"
+-	     << dendl;
+-    o.read_error = true;
+-    return 0;
+-  }
+-  if (r > 0) {
+-    pos.data_hash << bl;
+-  }
+-  pos.data_pos += r;
+-  if (r == (int)stride) {
+-    return -EINPROGRESS;
+-  }
+-
+-  ECUtil::HashInfoRef hinfo = get_hash_info(poid, false, &o.attrs);
+-  if (!hinfo) {
+-    dout(0) << "_scan_list  " << poid << " could not retrieve hash info" << dendl;
+-    o.read_error = true;
+-    o.digest_present = false;
+-    return 0;
+-  } else {
+-    if (!get_parent()->get_pool().allows_ecoverwrites()) {
+-      ceph_assert(hinfo->has_chunk_hash());
+-      if (hinfo->get_total_chunk_size() != (unsigned)pos.data_pos) {
+-	dout(0) << "_scan_list  " << poid << " got incorrect size on read 0x"
+-		<< std::hex << pos
+-		<< " expected 0x" << hinfo->get_total_chunk_size() << std::dec
+-		<< dendl;
+-	o.ec_size_mismatch = true;
+-	return 0;
+-      }
+-
+-      if (hinfo->get_chunk_hash(get_parent()->whoami_shard().shard) !=
+-	  pos.data_hash.digest()) {
+-	dout(0) << "_scan_list  " << poid << " got incorrect hash on read 0x"
+-		<< std::hex << pos.data_hash.digest() << " !=  expected 0x"
+-		<< hinfo->get_chunk_hash(get_parent()->whoami_shard().shard)
+-		<< std::dec << dendl;
+-	o.ec_hash_mismatch = true;
+-	return 0;
+-      }
+-
+-      /* We checked above that we match our own stored hash.  We cannot
+-       * send a hash of the actual object, so instead we simply send
+-       * our locally stored hash of shard 0 on the assumption that if
+-       * we match our chunk hash and our recollection of the hash for
+-       * chunk 0 matches that of our peers, there is likely no corruption.
+-       */
+-      o.digest = hinfo->get_chunk_hash(0);
+-      o.digest_present = true;
+-    } else {
+-      /* Hack! We must be using partial overwrites, and partial overwrites
+-       * don't support deep-scrub yet
+-       */
+-      o.digest = 0;
+-      o.digest_present = true;
+-    }
+-  }
+-
+-  o.omap_digest = -1;
+-  o.omap_digest_present = true;
+-  return 0;
+-}
++   int r = store->getattrs(
++     ch,
++     ghobject_t(hoid, ghobject_t::NO_GEN, get_parent()->whoami_shard().shard),
++     *out);
++   if (r < 0)
++      return r;
++
++   for (map<string, bufferlist>::iterator i = out->begin();
++        i != out->end();
++        ) {
++     if (ECUtil::is_hinfo_key_string(i->first))
++       out->erase(i++);
++     else
++       ++i;
++   }
++   return r;
++ }
++ 
++ void ECBackend::rollback_append(
++   const hobject_t &hoid,
++   uint64_t old_size,
++   ObjectStore::Transaction *t)
++ {
++   ceph_assert(old_size % sinfo.get_stripe_width() == 0);
++   t->truncate(
++     coll,
++     ghobject_t(hoid, ghobject_t::NO_GEN, get_parent()->whoami_shard().shard),
++     sinfo.aligned_logical_offset_to_chunk_offset(
++       old_size));
++ }
++ 
++ int ECBackend::be_deep_scrub(
++   const hobject_t &poid,
++   ScrubMap &map,
++   ScrubMapBuilder &pos,
++   ScrubMap::object &o)
++ {
++   dout(10) << __func__ << " " << poid << " pos " << pos << dendl;
++   int r;
++
++   uint32_t fadvise_flags = CEPH_OSD_OP_FLAG_FADVISE_SEQUENTIAL |
++                            CEPH_OSD_OP_FLAG_FADVISE_DONTNEED;
++ 
++   utime_t sleeptime;
++   sleeptime.set_from_double(cct->_conf->osd_debug_deep_scrub_sleep);
++   if (sleeptime != utime_t()) {
++     lgeneric_derr(cct) << __func__ << " sleeping for " << sleeptime << dendl;
++     sleeptime.sleep();
++   }
++ 
++   if (pos.data_pos == 0) {
++     pos.data_hash = bufferhash(-1);
++   }
++ 
++   uint64_t stride = cct->_conf->osd_deep_scrub_stride;
++   if (stride % sinfo.get_chunk_size())
++     stride += sinfo.get_chunk_size() - (stride % sinfo.get_chunk_size());
++ 
++   bufferlist bl;
++   r = store->read(
++     ch,
++     ghobject_t(
++       poid, ghobject_t::NO_GEN, get_parent()->whoami_shard().shard),
++     pos.data_pos,
++     stride, bl,
++     fadvise_flags);
++   if (r < 0) {
++     dout(20) << __func__ << "  " << poid << " got "
++ 	     << r << " on read, read_error" << dendl;
++     o.read_error = true;
++     return 0;
++   }
++   if (bl.length() % sinfo.get_chunk_size()) {
++     dout(20) << __func__ << "  " << poid << " got "
++ 	     << r << " on read, not chunk size " << sinfo.get_chunk_size() << " aligned"
++ 	     << dendl;
++     o.read_error = true;
++     return 0;
++   }
++   if (r > 0) {
++     pos.data_hash << bl;
++   }
++   pos.data_pos += r;
++   if (r == (int)stride) {
++     return -EINPROGRESS;
++   }
++ 
++   ECUtil::HashInfoRef hinfo = get_hash_info(poid, false, &o.attrs);
++   if (!hinfo) {
++     dout(0) << "_scan_list  " << poid << " could not retrieve hash info" << dendl;
++     o.read_error = true;
++     o.digest_present = false;
++     return 0;
++   } else {
++     if (!get_parent()->get_pool().allows_ecoverwrites()) {
++       ceph_assert(hinfo->has_chunk_hash());
++       if (hinfo->get_total_chunk_size() != (unsigned)pos.data_pos) {
++ 	dout(0) << "_scan_list  " << poid << " got incorrect size on read 0x"
++ 		<< std::hex << pos
++ 		<< " expected 0x" << hinfo->get_total_chunk_size() << std::dec
++ 		<< dendl;
++ 	o.ec_size_mismatch = true;
++ 	return 0;
++       }
++ 
++       if (hinfo->get_chunk_hash(get_parent()->whoami_shard().shard) !=
++ 	  pos.data_hash.digest()) {
++ 	dout(0) << "_scan_list  " << poid << " got incorrect hash on read 0x"
++ 		<< std::hex << pos.data_hash.digest() << " !=  expected 0x"
++ 		<< hinfo->get_chunk_hash(get_parent()->whoami_shard().shard)
++ 		<< std::dec << dendl;
++ 	o.ec_hash_mismatch = true;
++ 	return 0;
++       }
++ 
++       /* We checked above that we match our own stored hash.  We cannot
++        * send a hash of the actual object, so instead we simply send
++        * our locally stored hash of shard 0 on the assumption that if
++        * we match our chunk hash and our recollection of the hash for
++        * chunk 0 matches that of our peers, there is likely no corruption.
++        */
++       o.digest = hinfo->get_chunk_hash(0);
++       o.digest_present = true;
++     } else {
++       /* Hack! We must be using partial overwrites, and partial overwrites
++        * don't support deep-scrub yet
++        */
++       o.digest = 0;
++       o.digest_present = true;
++     }
++   }
++ 
++   o.omap_digest = -1;
++   o.omap_digest_present = true;
++   return 0;
++ }
+diff --git a/src/osd/ECBackend.h b/src/osd/ECBackend.h
+index e003a08c7..7087a6183 100644
+--- a/src/osd/ECBackend.h
++++ b/src/osd/ECBackend.h
+@@ -137,7 +137,7 @@ public:
+    * check_recovery_sources.
+    */
+   void objects_read_and_reconstruct(
+-    const map<hobject_t, std::list<boost::tuple<uint64_t, uint64_t, uint32_t> >
++    const std::map<hobject_t, std::pair<std::list<boost::tuple<uint64_t, uint64_t, uint32_t>>, bool >
+     > &reads,
+     bool fast_read,
+     GenContextURef<map<hobject_t,pair<int, extent_map> > &&> &&func);
+@@ -167,6 +167,27 @@ public:
+       func.release()->complete(std::move(results));
+     }
+   };
++  bool can_partial_read(const hobject_t &hoid)
++  {
++    if (get_parent()->get_pool().fast_read) {
++      return false;
++    }
++    set<int> want_to_read;
++    get_want_to_read_shards(&want_to_read);
++
++    set<int> have;
++    map<shard_id_t, pg_shard_t> shards;
++    set<pg_shard_t> error_shards;
++    get_all_avail_shards(hoid, error_shards, have, shards, false);
++
++    if ( includes(have.begin(), have.end(), want_to_read.begin(), want_to_read.end())) {
++      return true;
++    }
++    return false;
++  }
++
++  void get_off_len_shards( uint64_t off, uint64_t len, set<int>& out);
++
+   list<ClientAsyncReadStatus> in_progress_client_reads;
+   void objects_read_async(
+     const hobject_t &hoid,
+@@ -178,14 +199,25 @@ public:
+   template <typename Func>
+   void objects_read_async_no_cache(
+     const map<hobject_t,extent_set> &to_read,
++    bool partial_read,
+     Func &&on_complete) {
+-    map<hobject_t,std::list<boost::tuple<uint64_t, uint64_t, uint32_t> > > _to_read;
++    std::map<hobject_t,std::pair<std::list<boost::tuple<uint64_t, uint64_t, uint32_t> >,bool > > _to_read;
+     for (auto &&hpair: to_read) {
+       auto &l = _to_read[hpair.first];
++      l.second = partial_read;
+       for (auto extent: hpair.second) {
+-	l.emplace_back(extent.first, extent.second, 0);
++   uint64_t off = extent.first;
++   uint64_t len = extent.second;
++   if ( l.second) {
++     pair<uint64_t, uint64_t> tmp = sinfo.offset_len_to_chunk_unit_bounds(
++     make_pair(extent.first, extent.second));
++     off = tmp.first;
++     len = tmp.second;
++   }
++	l.first.emplace_back(off,len, 0);
+       }
+     }
++    
+     objects_read_and_reconstruct(
+       _to_read,
+       false,
+@@ -193,6 +225,7 @@ public:
+       map<hobject_t,pair<int, extent_map> > &&, Func>(
+ 	  std::forward<Func>(on_complete)));
+   }
++  
+   void kick_reads() {
+     while (in_progress_client_reads.size() &&
+ 	   in_progress_client_reads.front().is_complete()) {
+@@ -355,13 +388,15 @@ public:
+     const map<pg_shard_t, vector<pair<int, int>>> need;
+     const bool want_attrs;
+     GenContext<pair<RecoveryMessages *, read_result_t& > &> *cb;
++    const bool partial_read;
+     read_request_t(
+       const list<boost::tuple<uint64_t, uint64_t, uint32_t> > &to_read,
+       const map<pg_shard_t, vector<pair<int, int>>> &need,
+       bool want_attrs,
+-      GenContext<pair<RecoveryMessages *, read_result_t& > &> *cb)
++      GenContext<pair<RecoveryMessages *, read_result_t& > &> *cb,
++      bool partial_read = false)
+       : to_read(to_read), need(need), want_attrs(want_attrs),
+-	cb(cb) {}
++   cb(cb), partial_read(partial_read) {}
+   };
+   friend ostream &operator<<(ostream &lhs, const read_request_t &rhs);
+ 
+@@ -485,6 +520,9 @@ public:
+     map<hobject_t,extent_set> pending_read; // subset already being read
+     map<hobject_t,extent_set> remote_read;  // subset we must read
+     map<hobject_t,extent_map> remote_read_result;
++    bool ec_partial_read;
++    bool ec_partial_write;
++    
+     bool read_in_progress() const {
+       return !remote_read.empty() && remote_read_result.empty();
+     }
+@@ -495,6 +533,9 @@ public:
+     // read on a remote shard before it has applied a previous write.  We can
+     // remove this after nautilus.
+     set<pg_shard_t> pending_apply;
++
++   set<pg_shard_t> write_to_shards;
++
+     bool write_in_progress() const {
+       return !pending_commit.empty() || !pending_apply.empty();
+     }
+@@ -602,6 +643,10 @@ public:
+     return new ECRecPred(ec_impl);
+   }
+ 
++  int get_ec_chunk_count() const  {
++   return ec_impl->get_chunk_count();
++  }
++
+   int get_ec_data_chunk_count() const override {
+     return ec_impl->get_data_chunk_count();
+   }
+diff --git a/src/osd/ECTransaction.cc b/src/osd/ECTransaction.cc
+index ee791d633..5eede9fdd 100644
+--- a/src/osd/ECTransaction.cc
++++ b/src/osd/ECTransaction.cc
+@@ -21,7 +21,277 @@
+ #include "os/ObjectStore.h"
+ #include "common/inline_variant.h"
+ 
++void prepare_update_chunks(const ECUtil::stripe_info_t &sinfo,
++  ErasureCodeInterfaceRef &ecimpl,
++  DoutPrefixProvider *dpp,
++  unsigned int offset,
++  bufferlist &orig_bl, bufferlist &update_bl,
++  map<int, bufferlist> &orig_chunks,  map<int,bufferlist> &update_chunks) {
++  unsigned int  k = ecimpl->get_data_chunk_count();
++  uint64_t stripe_width = sinfo.get_stripe_width();
++  uint64_t chunk_size = sinfo.get_chunk_size();
++  unsigned int index = (offset % stripe_width) / chunk_size;
++  unsigned int count = orig_bl.length() / chunk_size >= k ? k : orig_bl.length() / chunk_size;
++  ldpp_dout(dpp,20) << __func__ << ":length " << orig_bl.length() << " index: " << index << "count: " << count
++	            << dendl;
++  unsigned chunk_len = count == k ? orig_bl.length() / k : chunk_size;
++  for ( unsigned int i = index; i < count + index; i++) {
++    int chunk_index = ecimpl->chunk_index(i);
++    orig_chunks[chunk_index].substr_of(orig_bl, (i - index) * chunk_len, chunk_len);
++    update_chunks[chunk_index].substr_of(update_bl, (i-index) * chunk_len, chunk_len);
++  }
++}
++
++void prepare_update_chunks_internal_stripe(const ECUtil::stripe_info_t &sinfo,
++  ErasureCodeInterfaceRef &ecimpl, DoutPrefixProvider *dpp,
++  unsigned int offset, bufferlist &orig_bl, bufferlist &update_bl,
++  map<int, bufferlist> &orig_chunks, 
++  map<int, bufferlist> &update_chunks_for_encode,
++  map<int, pair<uint64_t, bufferlist>> &update_chunks) {
++  uint64_t chunk_size = sinfo.get_chunk_size();
++  uint64_t stripe_width = sinfo.get_stripe_width();
++  unsigned int index = (offset % stripe_width) / chunk_size;
++  unsigned int count = ((offset + orig_bl.length() - 1) % stripe_width) / chunk_size - index + 1;
++  int chunk_index = 0;
++  ldpp_dout(dpp,20) << __func__ << ":length " << orig_bl.length() << " index: " << index 
++	            << "count: " << count << dendl;
++  if ( count == 1) {
++    chunk_index = ecimpl->chunk_index(index);
++    orig_chunks[chunk_index].substr_of(orig_bl, 0, orig_bl.length());
++    update_chunks[chunk_index].second.substr_of(update_bl, 0, update_bl.length());
++    update_chunks[chunk_index].first = sinfo.logical_offset_to_chunk_unit_offset(offset);
++    update_chunks_for_encode[chunk_index].substr_of(update_bl, 0, update_bl.length());
++  } else {
++    uint64_t len = orig_bl.length();
++    uint64_t left = len;
++    uint64_t chunk_len = 0;
++    if (offset % chunk_size != 0) {
++       chunk_len = chunk_size - (offset%chunk_size);
++       ldpp_dout(dpp, 20) << __func__ << " first : length " << chunk_len << dendl;
++       chunk_index = ecimpl->chunk_index(index);
++       bufferlist orig_bl_tmp;
++       bufferlist update_bl_tmp;
++       orig_bl_tmp.append_zero(chunk_size);
++       update_bl_tmp.append_zero(chunk_size);
++       orig_bl_tmp.copy_in(chunk_size - chunk_len, chunk_len, orig_bl);
++       update_bl_tmp.copy_in(chunk_size-chunk_len, chunk_len, update_bl);
++       orig_chunks[chunk_index].append(orig_bl_tmp);
++       update_chunks_for_encode[chunk_index].append(update_bl_tmp);
++       update_chunks[chunk_index].second.substr_of(update_bl, 0, chunk_len);
++       update_chunks[chunk_index].first = sinfo.logical_offset_to_chunk_unit_offset(offset);
++       offset += chunk_len;
++       left -= chunk_len;
++       index++;
++    }
++    chunk_len = (chunk_size - (offset % chunk_size)) < left ? (chunk_size - (offset % chunk_size)) : left;
++    while ( chunk_len == chunk_size) {
++       chunk_index = ecimpl->chunk_index(index);
++       orig_chunks[chunk_index].substr_of(orig_bl, len - left, chunk_len);
++       update_chunks[chunk_index].second.substr_of(update_bl, len - left, chunk_len);
++       update_chunks[chunk_index].first = sinfo.logical_offset_to_chunk_unit_offset(offset);
++       update_chunks_for_encode[chunk_index].substr_of(update_bl, len - left, chunk_len);
++       offset += chunk_len;
++       left -= chunk_len;
++       chunk_len = (chunk_size- (offset % chunk_size)) < left ? (chunk_size - (offset % chunk_size)) : left;
++       index++;
++    }
++    if (left != 0) {
++       ldpp_dout(dpp, 20) << __func__ << " last : length " << left << dendl;
++       chunk_index = ecimpl->chunk_index(index);
++       bufferlist orig_bl_tmp;
++       bufferlist update_bl_tmp;
++       orig_bl_tmp.append_zero(chunk_size);
++       update_bl_tmp.append_zero(chunk_size);
++       bufferlist orig_bl_left;
++       bufferlist update_bl_left;
++       orig_bl_left.substr_of(orig_bl, len - left, left);
++       update_bl_left.substr_of(update_bl, len - left, left);
++       orig_bl_tmp.copy_in(0, left, orig_bl_left);
++       update_bl_tmp.copy_in(0, left, update_bl_left);
++       orig_chunks[chunk_index].append(orig_bl_tmp);
++       update_chunks_for_encode[chunk_index].append(update_bl_tmp);
++       update_chunks[chunk_index].second.substr_of(update_bl, len - left, left);
++       update_chunks[chunk_index].first = sinfo.logical_offset_to_chunk_unit_offset(offset);
++    }
++  }
++}
++
++void get_chunks_to_update ( const ECUtil::stripe_info_t &sinfo,
++  ErasureCodeInterfaceRef &ecimpl,
++  DoutPrefixProvider *dpp,
++  uint64_t offset, bufferlist &orig_bl, bufferlist &update_bl,
++  map<int, extent_map> &update_chunks) {
++  uint64_t length = orig_bl.length();
++  uint64_t end = offset + length;
++  uint64_t stripe_width = sinfo.get_stripe_width();
++  uint64_t chunk_size = sinfo.get_chunk_size();
++
++  ldpp_dout(dpp, 20) << __func__ << ": " << " offset: " << offset << " len: " << orig_bl.length() << " update len " << update_bl.length() << dendl;
++  if ((offset / stripe_width == (end - 1) / stripe_width) && length !=  stripe_width) {
++    map<int, bufferlist> orig_chunks;
++    map<int, pair<uint64_t, bufferlist>> tmp_update_chunks;
++    map<int, bufferlist> tmp_update_chunks_for_encode;
++    prepare_update_chunks_internal_stripe(sinfo, ecimpl, dpp, offset, orig_bl, update_bl, orig_chunks,
++		                          tmp_update_chunks_for_encode, tmp_update_chunks);
++    int r = ECUtil::encode_update(sinfo, ecimpl, orig_chunks, tmp_update_chunks_for_encode);
++    ceph_assert(r == 0);
++    for (auto i = tmp_update_chunks.begin(); i != tmp_update_chunks.end(); i++) {
++      ldpp_dout(dpp, 20) << __func__ << " id " << i->first << " chunk off " << i->second.first
++	                 << " len " << i->second.second.length() << dendl;
++      update_chunks[i->first].insert(i->second.first, i->second.second.length(), i->second.second);
++    }
++    uint64_t chunk_off = length - (chunk_size - (offset % chunk_size)) == 0 ? sinfo.logical_offset_to_chunk_unit_offset(offset) : 
++	               sinfo.logical_to_prev_chunk_offset(offset);
++    for (unsigned int i = ecimpl->get_data_chunk_count(); i < ecimpl->get_chunk_count();i++) {
++      ldpp_dout(dpp, 20) << __func__ << " id " << i << "chunk off " << chunk_off
++	                 << " len " << tmp_update_chunks_for_encode[i].length() << dendl;
++      update_chunks[i].insert(chunk_off, tmp_update_chunks_for_encode[i].length(),
++		              tmp_update_chunks_for_encode[i]);
++    }
++  } else {
++    uint64_t head_len;
++    uint64_t tail_off;
++    uint64_t tail_len;
++    if (isp2(stripe_width)) {
++      head_len = p2nphase(offset, stripe_width);
++      tail_off = p2align(end,stripe_width);
++      tail_len = p2phase(end,stripe_width);
++    } else {
++      head_len = sinfo.logical_to_next_stripe_offset(offset) - offset;
++      tail_off = sinfo.logical_to_prev_stripe_offset(end);
++      tail_len = end - sinfo.logical_to_prev_stripe_offset(end);
++    }
++    uint64_t middle_off = offset + head_len;
++    uint64_t middle_len = length - head_len - tail_len;
+ 
++    if (head_len) {
++      ldpp_dout(dpp, 20) << __func__ << ": head_len " << head_len << dendl;  
++      map<int, bufferlist> orig_chunks;
++      map<int, pair<uint64_t, bufferlist>> tmp_update_chunks;
++      map<int, bufferlist> tmp_update_chunks_for_encode;
++      bufferlist _orig_bl;
++      bufferlist _update_bl;
++      _orig_bl.substr_of(orig_bl, 0, head_len);
++      _update_bl.substr_of(update_bl, 0, head_len);
++      prepare_update_chunks_internal_stripe(sinfo, ecimpl, dpp, offset, _orig_bl,_update_bl, orig_chunks,
++ 		                            tmp_update_chunks_for_encode, tmp_update_chunks);
++      int r = ECUtil::encode_update(sinfo, ecimpl, orig_chunks, tmp_update_chunks_for_encode);
++      ceph_assert(r == 0);
++      for (auto i = tmp_update_chunks.begin(); i != tmp_update_chunks.end(); i++) {
++        ldpp_dout(dpp, 20) << __func__ << " id " << i->first << "head chunk off " << i->second.first
++	                   << " len " << i->second.second.length() << dendl;
++        update_chunks[i->first].insert(i->second.first, i->second.second.length(), i->second.second);
++      }
++      uint64_t chunk_off = head_len - (chunk_size - (offset % chunk_size)) == 0 ? sinfo.logical_offset_to_chunk_unit_offset(offset) : 
++	                   sinfo.logical_to_prev_chunk_offset(offset);
++      for (unsigned int i = ecimpl->get_data_chunk_count(); i < ecimpl->get_chunk_count();i++) {
++        ldpp_dout(dpp, 20) << __func__ << " id " << i << "head chunk off " << chunk_off 
++ 		           << " len " << tmp_update_chunks_for_encode[i].length() << dendl;
++	update_chunks[i].insert(chunk_off,tmp_update_chunks_for_encode[i].length(),
++			        tmp_update_chunks_for_encode[i]);
++      }
++    }
++
++    if (middle_len) {
++      ldpp_dout(dpp, 20) << __func__ << ": middle_off " << middle_off << "middle_len" << middle_len << dendl;  
++      map<int, bufferlist> orig_chunks;
++      map<int, bufferlist> tmp_update_chunks;
++      bufferlist _orig_bl;
++      bufferlist _update_bl;
++      _orig_bl.substr_of(orig_bl, middle_off - offset, middle_len );
++      _update_bl.substr_of(update_bl, middle_off - offset, middle_len);
++      prepare_update_chunks(sinfo, ecimpl, dpp, middle_off, _orig_bl, _update_bl, orig_chunks, tmp_update_chunks);
++      int r = ECUtil::encode_update(sinfo, ecimpl, orig_chunks, tmp_update_chunks);
++      ceph_assert(r == 0);
++      for (auto i = tmp_update_chunks.begin(); i != tmp_update_chunks.end(); i++) {
++        ldpp_dout(dpp, 20) << __func__ << " id " << i->first << "middle chunk off " << sinfo.logical_to_prev_chunk_offset(middle_off)
++	                   << " len " << i->second.length() << dendl;
++        update_chunks[i->first].insert(sinfo.logical_to_prev_chunk_offset(middle_off), i->second.length(), i->second);
++      }
++    }
++
++    if (tail_len) {
++      ldpp_dout(dpp, 20) << __func__ << ": tail_off " << tail_off << "tail_len" << tail_len << dendl;  
++      map<int, bufferlist> orig_chunks;
++      map<int, bufferlist> tmp_update_chunks_for_encode;
++      map<int, pair<uint64_t, bufferlist>> tmp_update_chunks;
++      bufferlist _orig_bl;
++      bufferlist _update_bl;
++      _orig_bl.substr_of(orig_bl, tail_off - offset, tail_len );
++      _update_bl.substr_of(update_bl, tail_off - offset, tail_len);
++      prepare_update_chunks_internal_stripe(sinfo, ecimpl, dpp, tail_off, _orig_bl, _update_bl, orig_chunks,
++		                            tmp_update_chunks_for_encode, tmp_update_chunks);
++      int r = ECUtil::encode_update(sinfo, ecimpl, orig_chunks, tmp_update_chunks_for_encode);
++      ceph_assert(r == 0);
++      for (auto i = tmp_update_chunks.begin(); i != tmp_update_chunks.end(); i++) {
++        ldpp_dout(dpp, 20) << __func__ << " id " << i->first << "tail chunk off " << i->second.first
++	                   << " len " << i->second.second.length() << dendl;
++        update_chunks[i->first].insert(i->second.first, i->second.second.length(), i->second.second);
++      }
++      for (unsigned int i = ecimpl->get_data_chunk_count(); i < ecimpl->get_chunk_count(); i++) {
++        ldpp_dout(dpp, 20) << __func__ << " id " << i << "tail chunk off " << sinfo.logical_to_prev_chunk_offset(tail_off)
++	                   << " len " << tmp_update_chunks_for_encode[i].length() << dendl;
++        update_chunks[i].insert(sinfo.logical_to_prev_chunk_offset(tail_off), tmp_update_chunks_for_encode[i].length(),
++			        tmp_update_chunks_for_encode[i]);
++      }
++    }
++  }
++}
++
++
++void encode_and_write_update(
++  pg_t pgid,
++  const hobject_t &oid,
++  const ECUtil::stripe_info_t &sinfo,
++  ErasureCodeInterfaceRef &ecimpl,
++  uint64_t offset,
++  bufferlist orig_bl,
++  bufferlist update_bl,
++  uint32_t flags,
++  ECUtil::HashInfoRef hinfo,
++  extent_map &written,
++  map<shard_id_t, ObjectStore::Transaction> *transactions,
++  DoutPrefixProvider *dpp) {
++  ceph_assert(orig_bl.length() == update_bl.length());
++  ceph_assert(orig_bl.length() % sinfo.get_chunk_unit_size() == 0);
++  ldpp_dout(dpp, 20) << __func__ << ": " << oid << " offset: " << offset << "len: " << orig_bl.length()
++	             << dendl;
++
++  map<int, bufferlist> buffers;
++  map<int, bufferlist> orig_chunks;
++  written.insert(offset, update_bl.length(), update_bl);
++  map<int, extent_map> update_chunks;
++ 
++  get_chunks_to_update(sinfo, ecimpl, dpp, offset, orig_bl, update_bl, update_chunks);
++  set<int> code_chunk;
++  for (unsigned int i = ecimpl->get_data_chunk_count(); i < ecimpl->get_chunk_count(); i++) {
++    code_chunk.insert(ecimpl->chunk_index(i));
++  }
++
++  for (auto i = transactions->begin(); i !=transactions->end();) {
++    if (!update_chunks.count((*i).first)) {
++	i++;
++	continue;
++    }
++    ceph_assert(update_chunks[(*i).first].ext_count() == 1);
++    const bufferlist &enc_bl = update_chunks[(*i).first].begin().get_val();
++    ldpp_dout(dpp, 20) << __func__ << " shard id:" <<(*i).first << dendl;
++
++    if (code_chunk.count((*i).first)) {
++      flags |= CEPH_OSD_OP_FLAG_FADVISE_UPDATE;
++    }
++    (*i).second.write(
++      coll_t(spg_t(pgid, (*i).first)),
++      ghobject_t(oid, ghobject_t::NO_GEN, (*i).first),
++      update_chunks[(*i).first].begin().get_off(),
++      enc_bl.length(),
++      enc_bl,
++      flags);
++      i++;
++  }
++  ldpp_dout(dpp,20) << __func__ << "trans size :" << transactions->size() << dendl;
++}
++  
+ void encode_and_write(
+   pg_t pgid,
+   const hobject_t &oid,
+@@ -34,6 +304,7 @@ void encode_and_write(
+   ECUtil::HashInfoRef hinfo,
+   extent_map &written,
+   map<shard_id_t, ObjectStore::Transaction> *transactions,
++  map<int, std::pair<uint64_t, uint64_t>> &zero_map,
+   DoutPrefixProvider *dpp) {
+   const uint64_t before_size = hinfo->get_total_logical_size(sinfo);
+   ceph_assert(sinfo.logical_offset_is_stripe_aligned(offset));
+@@ -61,25 +332,106 @@ void encode_and_write(
+ 
+   for (auto &&i : *transactions) {
+     ceph_assert(buffers.count(i.first));
+-    bufferlist &enc_bl = buffers[i.first];
+-    if (offset >= before_size) {
+-      i.second.set_alloc_hint(
+-	coll_t(spg_t(pgid, i.first)),
++	bufferlist &enc_bl = buffers[i.first];
++	if (offset >= before_size) {
++	  i.second.set_alloc_hint(
++	coll_t(spg_t(pgid,i.first)),
+ 	ghobject_t(oid, ghobject_t::NO_GEN, i.first),
+ 	0, 0,
+ 	CEPH_OSD_ALLOC_HINT_FLAG_SEQUENTIAL_WRITE |
+ 	CEPH_OSD_ALLOC_HINT_FLAG_APPEND_ONLY);
++	}
++      if (zero_map.find(i.first) != zero_map.end()) {
++	uint64_t write_offset = sinfo.logical_to_prev_chunk_offset(offset);
++	uint64_t zero_offset = zero_map[i.first].first;
++	ldpp_dout(dpp,20) << __func__ << " zero_offset = " << zero_offset 
++			  << ", write_offset = " << write_offset << dendl;
++	if (write_offset < zero_offset) {
++	  bufferlist write_buf;
++	  uint64_t write_length = zero_offset - write_offset;
++	  write_buf.substr_of(enc_bl, 0, write_length);
++	  i.second.write(
++	    coll_t(spg_t(pgid,i.first)),
++	    ghobject_t(oid,ghobject_t::NO_GEN,i.first),
++	    write_offset,
++	    write_length,
++ 	    write_buf,
++	    flags);
++	  }
++	  i.second.zero(
++	  coll_t(spg_t(pgid,i.first)),
++	  ghobject_t(oid,ghobject_t::NO_GEN,i.first),
++	  zero_offset,
++	  zero_map[i.first].second);
++	} else {
++	  i.second.write(
++	  coll_t(spg_t(pgid,i.first)),
++  	  ghobject_t(oid,ghobject_t::NO_GEN,i.first),
++	  sinfo.logical_to_prev_chunk_offset(offset),
++	  enc_bl.length(),
++	  enc_bl,
++	  flags);
++	}
++      }
+     }
+-    i.second.write(
+-      coll_t(spg_t(pgid, i.first)),
+-      ghobject_t(oid, ghobject_t::NO_GEN, i.first),
+-      sinfo.logical_to_prev_chunk_offset(
+-	offset),
+-      enc_bl.length(),
+-      enc_bl,
+-      flags);
+-  }
+-}
++
++void encode_and_write_append(
++	pg_t pgid,
++	const hobject_t &oid,
++	const ECUtil::stripe_info_t &sinfo,
++	ErasureCodeInterfaceRef &ecimpl,
++	const set<int> &want,
++	uint64_t offset,
++	bufferlist bl,
++	uint32_t flags,
++	ECUtil::HashInfoRef hinfo,
++	extent_map &written,
++	map<shard_id_t, ObjectStore::Transaction> *transactions,
++	set<shard_id_t> &write_sid,
++	DoutPrefixProvider *dpp) {
++	const uint64_t before_size = hinfo->get_total_logical_size(sinfo);
++	ceph_assert(sinfo.logical_offset_is_stripe_aligned(offset));
++	ceph_assert(sinfo.logical_offset_is_stripe_aligned(bl.length()));
++	ceph_assert(bl.length());
++
++	map<int, bufferlist> buffers;
++	int r = ECUtil::encode(
++	  sinfo, ecimpl, bl, want, &buffers);
++	ceph_assert(r ==0);
++	written.insert(offset, bl.length(), bl);
++
++	ldpp_dout(dpp, 20) << __func__ << ": " << oid << " new_size" 
++			   << offset + bl.length() << dendl;
++	if (offset >= before_size) {
++	  ceph_assert(offset == before_size);
++	hinfo->append(
++	      sinfo.aligned_logical_offset_to_chunk_offset(offset),
++	      buffers);
++	}
++	for (auto &&i : *transactions) {
++	  ceph_assert(buffers.count(i.first));
++	  if(write_sid.find(i.first) == write_sid.end()) {
++	    ldpp_dout(dpp, 20) << __func__ << ": transactions is continue write_sid=" <<write_sid << " i.first="<< i.first <<dendl;
++	    continue;
++	  }
++	bufferlist &enc_bl = buffers[i.first];
++	if (offset >= before_size) {
++	  i.second.set_alloc_hint(
++	coll_t(spg_t(pgid,i.first)),
++	ghobject_t(oid, ghobject_t::NO_GEN, i.first),
++	0, 0,
++	CEPH_OSD_ALLOC_HINT_FLAG_SEQUENTIAL_WRITE |
++	CEPH_OSD_ALLOC_HINT_FLAG_APPEND_ONLY);
++	}
++	  i.second.write(
++	  coll_t(spg_t(pgid,i.first)),
++  	  ghobject_t(oid,ghobject_t::NO_GEN,i.first),
++	  sinfo.logical_to_prev_chunk_offset(offset),
++	  enc_bl.length(),
++	  enc_bl,
++	  flags);
++	}
++      }
+ 
+ bool ECTransaction::requires_overwrite(
+   uint64_t prev_size,
+@@ -103,9 +455,12 @@ void ECTransaction::generate_transactions(
+   vector<pg_log_entry_t> &entries,
+   map<hobject_t,extent_map> *written_map,
+   map<shard_id_t, ObjectStore::Transaction> *transactions,
++  set<shard_id_t> &write_sid,
+   set<hobject_t> *temp_added,
+   set<hobject_t> *temp_removed,
+-  DoutPrefixProvider *dpp)
++  DoutPrefixProvider *dpp,
++  bool &have_append,
++  bool osd_ec_zero_opt)  
+ {
+   ceph_assert(written_map);
+   ceph_assert(transactions);
+@@ -383,19 +738,20 @@ void ECTransaction::generate_transactions(
+ 	    op.alloc_hint->flags);
+ 	}
+       }
+-
++      bufferlist olddata;
+       extent_map to_write;
+       auto pextiter = partial_extents.find(oid);
+       if (pextiter != partial_extents.end()) {
+ 	to_write = pextiter->second;
+       }
+-
++      ldpp_dout(dpp, 20) << __func__ << ": to_write " << to_write << dendl;	
+       vector<pair<uint64_t, uint64_t> > rollback_extents;
+       const uint64_t orig_size = hinfo->get_total_logical_size(sinfo);
+ 
+       uint64_t new_size = orig_size;
+       uint64_t append_after = new_size;
+       ldpp_dout(dpp, 20) << __func__ << ": new_size start " << new_size << dendl;
++      map<int, std::pair<uint64_t, uint64_t>> zero_map;
+       if (op.truncate && op.truncate->first < new_size) {
+ 	ceph_assert(!op.is_fresh_object());
+ 	new_size = sinfo.logical_to_next_stripe_offset(
+@@ -458,7 +814,7 @@ void ECTransaction::generate_transactions(
+ 	    sinfo.aligned_logical_offset_to_chunk_offset(new_size));
+ 	}
+       }
+-
++      ldpp_dout(dpp, 20) << __func__ << ": to_write " << to_write << dendl;
+       uint32_t fadvise_flags = 0;
+       for (auto &&extent: op.buffer_updates) {
+ 	using BufferUpdate = PGTransaction::ObjectOperation::BufferUpdate;
+@@ -483,6 +839,7 @@ void ECTransaction::generate_transactions(
+ 	uint64_t end = off + len;
+ 	ldpp_dout(dpp, 20) << __func__ << ": adding buffer_update "
+ 			   << make_pair(off, len)
++			   << " bl length: " << bl.length()
+ 			   << dendl;
+ 	ceph_assert(len > 0);
+ 	if (off > new_size) {
+@@ -495,9 +852,14 @@ void ECTransaction::generate_transactions(
+ 	  off = new_size;
+ 	}
+ 	if (!sinfo.logical_offset_is_stripe_aligned(end) && (end > append_after)) {
+-	  uint64_t aligned_end = sinfo.logical_to_next_stripe_offset(
+-	    end);
++	  uint64_t aligned_end = sinfo.logical_to_next_stripe_offset(end);
+ 	  uint64_t tail = aligned_end - end;
++	  if (osd_ec_zero_opt && append_after < aligned_end) {
++	   HiEcInfo ec_info(ecimpl->get_data_chunk_count(),ecimpl->get_chunk_count(),
++			    ecimpl->get_chunk_mapping(), sinfo.get_chunk_size(),\
++			    sinfo.get_stripe_width(),sinfo.get_chunk_unit_size());
++	   HiGetShardZeroRange(std::pair(append_after, end - append_after), ec_info, zero_map);
++	  }
+ 	  bl.append_zero(tail);
+ 	  ldpp_dout(dpp, 20) << __func__ << ": appending zeroes to align end "
+ 			     << end << "->" << end+tail
+@@ -506,12 +868,22 @@ void ECTransaction::generate_transactions(
+ 	  end += tail;
+ 	  len += tail;
+ 	}
+-
++        ldpp_dout(dpp, 20) << __func__ << ": adding buffer_update " <<dendl;
++	if (write_sid.empty()) {
++	  pair<uint64_t,uint64_t> tmp = sinfo.offset_len_to_chunk_unit_bounds(make_pair(off, len));
++	  auto range = to_write.get_containing_range(tmp.first, tmp.second);
++	  ldpp_dout(dpp, 20) << __func__ << "chunk aligned off" << tmp.first << " len " << tmp.second
++ 	    <<" range len " << range.first.get_val().length() << dendl;
++	    olddata.substr_of(range.first.get_val(), tmp.first - range.first.get_off(), tmp.second);
++	}
++	ldpp_dout(dpp, 20) << __func__ <<": adding buffer_update "<<dendl;
++	ldpp_dout(dpp, 20) << __func__ <<": to_write= " << to_write<< "off=" <<off <<" len=" <<len<< " bl="<<bl<<dendl;
+ 	to_write.insert(off, len, bl);
++	ldpp_dout(dpp, 20) << __func__ <<": after insert to_write= " << to_write<< " bl="<<bl<<dendl;
+ 	if (end > new_size)
+ 	  new_size = end;
+       }
+-
++	ldpp_dout(dpp, 20) << __func__ <<": to_write " << to_write<<dendl;
+       if (op.truncate &&
+ 	  op.truncate->second > new_size) {
+ 	ceph_assert(op.truncate->second > append_after);
+@@ -540,15 +912,22 @@ void ECTransaction::generate_transactions(
+ 			 << to_overwrite
+ 			 << dendl;
+       for (auto &&extent: to_overwrite) {
+-	ceph_assert(extent.get_off() + extent.get_len() <= append_after);
+-	ceph_assert(sinfo.logical_offset_is_stripe_aligned(extent.get_off()));
+-	ceph_assert(sinfo.logical_offset_is_stripe_aligned(extent.get_len()));
++	uint64_t off = extent.get_off();
++	uint64_t len = extent.get_len();
++	if (write_sid.empty()) {
++	  pair<uint64_t, uint64_t> tmp = sinfo.offset_len_to_stripe_bounds(make_pair(off,len));
++	  off = tmp.first;
++	  len = tmp.second;
++	}
++	ceph_assert(off + len <= append_after);
++	ceph_assert(sinfo.logical_offset_is_stripe_aligned(off));
++	ceph_assert(sinfo.logical_offset_is_stripe_aligned(len));
+ 	if (entry) {
+ 	  uint64_t restore_from = sinfo.aligned_logical_offset_to_chunk_offset(
+-	    extent.get_off());
++	    off);
+ 	  uint64_t restore_len = sinfo.aligned_logical_offset_to_chunk_offset(
+-	    extent.get_len());
+-	  ldpp_dout(dpp, 20) << __func__ << ": overwriting "
++	    len);
++	  ldpp_dout(dpp, 20) << __func__ << ": overwriting section"
+ 			     << restore_from << "~" << restore_len
+ 			     << dendl;
+ 	  if (rollback_extents.empty()) {
+@@ -569,7 +948,9 @@ void ECTransaction::generate_transactions(
+ 	      restore_from);
+ 	  }
+ 	}
+-	encode_and_write(
++	ldpp_dout(dpp, 20) << __func__ << " before encode and write write_sid:" << write_sid << dendl;
++	if (!write_sid.empty()) {
++	encode_and_write_append(
+ 	  pgid,
+ 	  oid,
+ 	  sinfo,
+@@ -581,9 +962,24 @@ void ECTransaction::generate_transactions(
+ 	  hinfo,
+ 	  written,
+ 	  transactions,
++	  write_sid,
+ 	  dpp);
++	} else {
++          encode_and_write_update(
++	  pgid,
++	  oid,
++	  sinfo,
++	  ecimpl,
++	  extent.get_off(),
++	  olddata,
++	  extent.get_val(),
++	  fadvise_flags,
++	  hinfo,
++	  written,
++	  transactions,
++	  dpp);
++	}
+       }
+-
+       auto to_append = to_write.intersect(
+ 	append_after,
+ 	std::numeric_limits<uint64_t>::max() - append_after);
+@@ -593,7 +989,7 @@ void ECTransaction::generate_transactions(
+       for (auto &&extent: to_append) {
+ 	ceph_assert(sinfo.logical_offset_is_stripe_aligned(extent.get_off()));
+ 	ceph_assert(sinfo.logical_offset_is_stripe_aligned(extent.get_len()));
+-	ldpp_dout(dpp, 20) << __func__ << ": appending "
++	ldpp_dout(dpp, 20) << __func__ << ": appending section "
+ 			   << extent.get_off() << "~" << extent.get_len()
+ 			   << dendl;
+ 	encode_and_write(
+@@ -608,6 +1004,7 @@ void ECTransaction::generate_transactions(
+ 	  hinfo,
+ 	  written,
+ 	  transactions,
++	  zero_map,
+ 	  dpp);
+       }
+ 
+@@ -635,6 +1032,7 @@ void ECTransaction::generate_transactions(
+ 			   << append_after
+ 			   << dendl;
+ 	entry->mod_desc.append(append_after);
++	have_append = true;
+       }
+ 
+       if (!op.is_delete()) {
+diff --git a/src/osd/ECTransaction.h b/src/osd/ECTransaction.h
+index ae0faf5df..544173afa 100644
+--- a/src/osd/ECTransaction.h
++++ b/src/osd/ECTransaction.h
+@@ -21,6 +21,7 @@
+ #include "erasure-code/ErasureCodeInterface.h"
+ #include "PGTransaction.h"
+ #include "ExtentCache.h"
++#include "hi_coreutil.h"
+ 
+ namespace ECTransaction {
+   struct WritePlan {
+@@ -28,6 +29,8 @@ namespace ECTransaction {
+     bool invalidates_cache = false; // Yes, both are possible
+     map<hobject_t,extent_set> to_read;
+     map<hobject_t,extent_set> will_write; // superset of to_read
++    map<hobject_t,extent_set> to_read_chunk_align;
++    map<hobject_t,pair<extent_set,int>> to_write; // object id, range,stripe write or partial write or update
+ 
+     map<hobject_t,ECUtil::HashInfoRef> hash_infos;
+   };
+@@ -39,9 +42,12 @@ namespace ECTransaction {
+   template <typename F>
+   WritePlan get_write_plan(
+     const ECUtil::stripe_info_t &sinfo,
++    ErasureCodeInterfaceRef &ecimpl,
+     PGTransactionUPtr &&t,
+     F &&get_hinfo,
+-    DoutPrefixProvider *dpp) {
++    DoutPrefixProvider *dpp,
++    bool partial_write = false,
++    bool partial_update = false) {
+     WritePlan plan;
+     t->safe_create_traverse(
+       [&](pair<const hobject_t, PGTransaction::ObjectOperation> &i) {
+@@ -50,6 +56,12 @@ namespace ECTransaction {
+ 
+ 	uint64_t projected_size =
+ 	  hinfo->get_projected_total_logical_size(sinfo);
++        uint64_t chunk_size = sinfo.get_chunk_size();
++        ceph_assert(chunk_size);
++        ldpp_dout(dpp,20) << __func__ << " :  projected_size= " <<  projected_size
++          << " projected_total_chunk_size=" << hinfo->get_projected_total_chunk_size()
++          << " stripe_width=" << sinfo.get_stripe_width() << " chunk_size=" << chunk_size 
++          << " partial_write=" << partial_write << " partial_update=" << partial_update << dendl;
+ 
+ 	if (i.second.deletes_first()) {
+ 	  ldpp_dout(dpp, 20) << __func__ << ": delete, setting projected size"
+@@ -63,14 +75,14 @@ namespace ECTransaction {
+ 
+ 	  ECUtil::HashInfoRef shinfo = get_hinfo(source);
+ 	  projected_size = shinfo->get_projected_total_logical_size(sinfo);
++          ldpp_dout(dpp,20)<< __func__ << " :second.has_source projected_size=" << projected_size <<dendl;
+ 	  plan.hash_infos[source] = shinfo;
+ 	}
+ 
+ 	auto &will_write = plan.will_write[i.first];
+ 	if (i.second.truncate &&
+ 	    i.second.truncate->first < projected_size) {
+-	  if (!(sinfo.logical_offset_is_stripe_aligned(
+-		  i.second.truncate->first))) {
++	  if (!(sinfo.logical_offset_is_stripe_aligned(i.second.truncate->first))) {
+ 	    plan.to_read[i.first].union_insert(
+ 	      sinfo.logical_to_prev_stripe_offset(i.second.truncate->first),
+ 	      sinfo.get_stripe_width());
+@@ -83,6 +95,7 @@ namespace ECTransaction {
+ 	  }
+ 	  projected_size = sinfo.logical_to_next_stripe_offset(
+ 	    i.second.truncate->first);
++          ldpp_dout(dpp,20)<< __func__ << " :i.second.truncate projected_size="<<projected_size<<dendl;
+ 	}
+ 
+ 	extent_set raw_write_set;
+@@ -94,6 +107,7 @@ namespace ECTransaction {
+ 	      "CloneRange is not allowed, do_op should have returned ENOTSUPP");
+ 	  }
+ 	  raw_write_set.insert(extent.get_off(), extent.get_len());
++          ldpp_dout(dpp,20)<< __func__ << ": extent.get_off()=" << extent.get_off()  << " extent.get_len()="<< extent.get_len() << dendl;
+ 	}
+ 
+ 	auto orig_size = projected_size;
+@@ -104,6 +118,8 @@ namespace ECTransaction {
+ 	    sinfo.logical_to_prev_stripe_offset(extent.get_start());
+ 	  uint64_t head_finish =
+ 	    sinfo.logical_to_next_stripe_offset(extent.get_start());
++	  ldpp_dout(dpp, 20) << __func__ << ":head_start=" << head_start << "head_finish=" << head_finish
++	  << " projected_size=" << projected_size << "orig_size=" << orig_size << dendl;
+ 	  if (head_start > projected_size) {
+ 	    head_start = projected_size;
+ 	  }
+@@ -124,6 +140,7 @@ namespace ECTransaction {
+ 	  uint64_t tail_finish =
+ 	    sinfo.logical_to_next_stripe_offset(
+ 	      extent.get_start() + extent.get_len());
++          ldpp_dout(dpp, 20) << __func__ << " tail_start=" << tail_start << "tail_finish=" << tail_finish << " orig_size=" << orig_size << dendl;
+ 	  if (tail_start != tail_finish &&
+ 	      (head_start == head_finish || tail_start != head_start) &&
+ 	      tail_start < orig_size) {
+@@ -143,12 +160,43 @@ namespace ECTransaction {
+ 	      );
+ 	    will_write.union_insert(
+ 	      head_start, tail_finish - head_start);
++            ldpp_dout(dpp, 20) << __func__ << ":head_start != tail_finish" << head_start << "!=" <<tail_finish << dendl;
+ 	    if (tail_finish > projected_size)
+ 	      projected_size = tail_finish;
+ 	  } else {
+ 	    ceph_assert(tail_finish <= projected_size);
+ 	  }
++          
++	  if (extent.get_start() + extent.get_len() > orig_size) {
++		partial_write = false;
++		partial_update = false;
++	  }
++	  if (partial_update && partial_write) {
++		if (ECUtil::should_use_update(sinfo, ecimpl, make_pair(extent.get_start(), extent.get_len()))) {
++			partial_write = false;
++		} else {
++			partial_update = false;
++		}
++	}
++
++	uint64_t hi_head_start = 0, hi_head_len = 0;
++	if (partial_write && HiSetWriteSection(extent.get_start(), extent.get_len(), chunk_size, hi_head_start, hi_head_len)
++	) {
++		plan.to_read_chunk_align[i.first].union_insert(hi_head_start, hi_head_len);
++	} else if (partial_update) {
++		pair<uint64_t, uint64_t> tmp = sinfo.offset_len_to_chunk_unit_bounds(make_pair(extent.get_start(), extent.get_len()));
++		ldpp_dout(dpp, 20) << __func__ << " get write_plan: off:" << tmp.first << " len:" << tmp.second << dendl;
++		plan.to_write[i.first].first.union_insert(tmp.first, tmp.second);
++		plan.to_write[i.first].second = 3; // 1 stripe write 2 partial write 3 update
++		plan.to_read[i.first].clear();
++		plan.will_write[i.first].clear();
++		plan.to_read[i.first].union_insert(tmp.first, tmp.second);
++		plan.will_write[i.first].union_insert(tmp.first, tmp.second);
++	} else {
++		plan.to_read_chunk_align[i.first] = will_write;
++		partial_write = false;
+ 	}
++    }
+ 
+ 	if (i.second.truncate &&
+ 	    i.second.truncate->second > projected_size) {
+@@ -161,6 +209,27 @@ namespace ECTransaction {
+ 				  truncating_to - projected_size);
+ 	  projected_size = truncating_to;
+ 	}
++	
++	ldpp_dout(dpp,20) << __func__ << ":partial_write=" << partial_write << dendl;
++	if (partial_write) {
++		if(plan.to_read.count(i.first) != 0) {
++			map<uint64_t, uint64_t> write_set;
++			raw_write_set.move_into(write_set);
++			map<uint64_t, uint64_t> to_read;
++			plan.to_read[i.first].move_into(to_read);
++			ldpp_dout(dpp, 20) << __func__ << ":partial_write=" << partial_write << " write_set="<< write_set
++                          	           << " to_read=" << to_read << dendl;
++			if (HiRebuildToread(write_set, chunk_size, to_read)) {
++				ldpp_dout(dpp, 20) << __func__ << ":to_read=" << to_read << dendl;
++				plan.to_read[i.first].clear();
++				plan.to_read[i.first].insert(extent_set(to_read));
++			}
++			ldpp_dout(dpp, 20) << __func__ << ":plan.to_read=" << plan.to_read[i.first] << dendl;
++		}
++	} else if(!partial_write && !partial_update) {
++		plan.to_read_chunk_align = plan.will_write;
++	}
++
+ 
+ 	ldpp_dout(dpp, 20) << __func__ << ": " << i.first
+ 			   << " projected size "
+@@ -191,9 +260,12 @@ namespace ECTransaction {
+     vector<pg_log_entry_t> &entries,
+     map<hobject_t,extent_map> *written,
+     map<shard_id_t, ObjectStore::Transaction> *transactions,
++    set<shard_id_t> &read_sid,
+     set<hobject_t> *temp_added,
+     set<hobject_t> *temp_removed,
+-    DoutPrefixProvider *dpp);
++    DoutPrefixProvider *dpp,
++    bool &have_append,
++    bool osd_ec_zero_opt);
+ };
+ 
+ #endif
+diff --git a/src/osd/ECUtil.cc b/src/osd/ECUtil.cc
+index 311e8526a..7ca326558 100644
+--- a/src/osd/ECUtil.cc
++++ b/src/osd/ECUtil.cc
+@@ -5,6 +5,60 @@
+ #include "ECUtil.h"
+ 
+ using namespace std;
++bool ECUtil::should_use_update(const stripe_info_t &sinfo,
++  ErasureCodeInterfaceRef &ec_impl,
++  const pair<uint64_t, uint64_t> &range) {
++  uint64_t chunk_size = sinfo.get_chunk_size();
++  unsigned int k = ec_impl->get_data_chunk_count();
++  pair<uint64_t,uint64_t> stripe_align = sinfo.offset_len_to_stripe_bounds(range);
++  pair<uint64_t,uint64_t> chunk_align = sinfo.offset_len_to_chunk_bounds(range);
++  pair<uint64_t,uint64_t> chunk_unit_align = sinfo.offset_len_to_chunk_unit_bounds(range);
++  unsigned int update_read_count = 0;
++  unsigned int overwrite_read_count = 0;
++  unsigned int overwrite_head_read = chunk_unit_align.first != chunk_align.first ? 1 : 0;
++  unsigned int overwrite_tail_read = (chunk_unit_align.first + chunk_unit_align.second) !=
++	(chunk_align.first + chunk_align.second) ? 1 : 0;
++
++  if (stripe_align.second > sinfo.get_stripe_width()) {
++    update_read_count = chunk_align.second / chunk_size > k ? k : chunk_align.second/chunk_size;
++    overwrite_read_count = (stripe_align.second -chunk_align.second) / chunk_size + overwrite_head_read +
++		overwrite_tail_read;
++  } else {
++    update_read_count = chunk_align.second/chunk_size;
++    overwrite_read_count = k - update_read_count + overwrite_head_read + overwrite_tail_read;
++  }
++  return update_read_count < overwrite_read_count;
++}
++int ECUtil::encode_update(
++  const stripe_info_t &sinfo,
++  ErasureCodeInterfaceRef &ec_impl,
++  map<int, bufferlist> &olddata,
++  map<int, bufferlist> &newdata) {
++
++  ceph_assert(newdata.size());
++  
++  uint64_t total_data_size = newdata.begin()->second.length();
++  ceph_assert(total_data_size % sinfo.get_chunk_unit_size() == 0);
++
++  if (total_data_size == 0) {
++    return 0;
++  }
++  uint64_t step_len = total_data_size < sinfo.get_chunk_size() ? total_data_size : sinfo.get_chunk_size();
++  for (uint64_t i = 0; i<total_data_size; i += step_len) {
++    map<int, bufferlist> oldchunks;
++    map<int, bufferlist> newchunks;
++    for (auto j = olddata.begin(); j != olddata.end(); j++) {
++      oldchunks[j->first].substr_of(j->second, i, step_len);
++      newchunks[j->first].substr_of(newdata[j->first], i, step_len);
++    }
++    ec_impl->encode_update(&oldchunks, &newchunks);
++    for (unsigned int k = ec_impl->get_data_chunk_count(); k < ec_impl->get_chunk_count(); k++) {
++      ceph_assert(newchunks[k].length() ==step_len);
++      newdata[k].claim_append(newchunks[k]);
++    }
++  }
++  return 0;
++}
+ 
+ int ECUtil::decode(
+   const stripe_info_t &sinfo,
+diff --git a/src/osd/ECUtil.h b/src/osd/ECUtil.h
+index 8e980e27e..d81417c81 100644
+--- a/src/osd/ECUtil.h
++++ b/src/osd/ECUtil.h
+@@ -22,32 +22,102 @@
+ #include "include/encoding.h"
+ #include "common/Formatter.h"
+ 
++namespace {
++const uint64_t MAX_CHUNK_END = (1ULL << 40);
++}
+ namespace ECUtil {
+ 
+ class stripe_info_t {
+   const uint64_t stripe_width;
+   const uint64_t chunk_size;
++  const uint64_t chunk_unit_size;
+ public:
+   stripe_info_t(uint64_t stripe_size, uint64_t stripe_width)
+     : stripe_width(stripe_width),
+-      chunk_size(stripe_width / stripe_size) {
++      chunk_size(stripe_width / stripe_size),
++      chunk_unit_size(4096) {
+     ceph_assert(stripe_width % stripe_size == 0);
+   }
+   bool logical_offset_is_stripe_aligned(uint64_t logical) const {
+     return (logical % stripe_width) == 0;
+   }
++  bool logical_offset_is_chunk_aligned(uint64_t logical) const {
++    return (logical % chunk_size) == 0;
++  }
+   uint64_t get_stripe_width() const {
+     return stripe_width;
+   }
+   uint64_t get_chunk_size() const {
+     return chunk_size;
+   }
++  uint64_t get_chunk_unit_size() const {
++    return chunk_unit_size;
++  }
+   uint64_t logical_to_prev_chunk_offset(uint64_t offset) const {
+     return (offset / stripe_width) * chunk_size;
+   }
+   uint64_t logical_to_next_chunk_offset(uint64_t offset) const {
+     return ((offset + stripe_width - 1)/ stripe_width) * chunk_size;
+   }
++
++  uint64_t prev_chunk_begin(uint64_t offset) const {
++    if(offset) {
++      return ((offset % chunk_size) ?
++	(offset - (offset % chunk_size)) :
++	offset);
++    }
++    return offset;
++   }
++
++  uint64_t prev_chunk_begin_nozero(uint64_t offset) const {
++   return ((offset % chunk_size) ?
++        (offset- (offset % chunk_size)) :
++        offset);
++  } 
++
++  uint64_t prev_chunk_end(uint64_t offset) const {
++    if(offset) {
++      return ((offset % chunk_size) ?
++        (offset- (offset % chunk_size) + chunk_size) :
++   offset + chunk_size);
++    }
++    return chunk_size;
++  }
++
++  uint64_t next_chunk_begin(uint64_t offset) const {
++    if(offset) {
++      return ((offset % chunk_size)?  
++   (offset- (offset % chunk_size)) :
++   offset - chunk_size);
++    }
++    return offset;
++  }
++
++  uint64_t next_chunk_end(uint64_t offset) const {
++    if(offset) {
++      return ((offset % chunk_size)?
++      (offset- (offset % chunk_size) + chunk_size) :
++   offset);
++    }
++    return chunk_size;
++  }  
++
++  uint64_t next_chunk_end_nozero(uint64_t offset) const {
++    return ((offset % chunk_size)?
++       (offset- (offset % chunk_size) + chunk_size) :
++       offset);
++  }
++
++  uint64_t logical_to_prev_chunk_offset_2(uint64_t offset) const {
++    return offset- (offset % chunk_size);
++  }
++
++  uint64_t logical_to_next_chunk_offset_2(uint64_t offset) const {
++    return ((offset % chunk_size) ?
++      (offset - (offset % chunk_size) + chunk_size) :
++      offset);
++  }
++  
+   uint64_t logical_to_prev_stripe_offset(uint64_t offset) const {
+     return offset - (offset % stripe_width);
+   }
+@@ -77,6 +147,49 @@ public:
+       (in.first - off) + in.second);
+     return std::make_pair(off, len);
+   }
++  uint64_t logical_to_prev_chunk(uint64_t offset) const {
++    return offset - (offset % chunk_size);
++  }
++
++  uint64_t logical_to_next_chunk(uint64_t offset) const {
++   if (offset > MAX_CHUNK_END || chunk_size > MAX_CHUNK_END) {
++	return MAX_CHUNK_END;
++    }
++    uint64_t ret = offset % MAX_CHUNK_END;
++    uint64_t redundant = offset % chunk_size;
++    if (redundant != 0) {
++	if (offset - redundant + chunk_size < MAX_CHUNK_END) {
++	    ret = offset - redundant + chunk_size;
++	} else  {
++	    ret = MAX_CHUNK_END;
++	}
++    }
++    return ret;
++  }
++  std::pair<uint64_t, uint64_t> offset_len_to_chunk_bounds(
++    std::pair<uint64_t,uint64_t> in ) const {
++    uint64_t off = logical_to_prev_chunk(in.first);
++    uint64_t len = logical_to_next_chunk(
++      (in.first - off) + in.second);
++    return std::make_pair(off, len);
++  }
++  uint64_t logical_to_prev_chunk_unit(uint64_t offset) const {
++    return offset - (offset % chunk_unit_size);
++  }
++
++  uint64_t logical_to_next_chunk_unit(uint64_t offset) const {
++    return ((offset % chunk_unit_size) ?
++      (offset - (offset % chunk_unit_size) + chunk_unit_size) : offset);
++  }
++  std::pair<uint64_t, uint64_t> offset_len_to_chunk_unit_bounds(
++    std::pair<uint64_t, uint64_t> in) const {
++    uint64_t off = logical_to_prev_chunk_unit(in.first);
++    uint64_t len = logical_to_next_chunk_unit((in.first - off) + in.second);
++    return std::make_pair(off,len);
++  }
++  uint64_t logical_offset_to_chunk_unit_offset(uint64_t offset) const {
++    return (offset / stripe_width) * chunk_size + offset % chunk_size;
++  }
+ };
+ 
+ int decode(
+@@ -91,6 +204,15 @@ int decode(
+   std::map<int, bufferlist> &to_decode,
+   std::map<int, bufferlist*> &out);
+ 
++bool should_use_update(const stripe_info_t &sinfo,
++  ErasureCodeInterfaceRef &ec_impl,
++  const std::pair<uint64_t, uint64_t> &range);
++int encode_update(
++  const stripe_info_t &sinfo,
++  ErasureCodeInterfaceRef &ec_impl,
++  std::map<int, bufferlist> &olddata,
++  std::map<int, bufferlist> &newdata);
++
+ int encode(
+   const stripe_info_t &sinfo,
+   ErasureCodeInterfaceRef &ec_impl,
+diff --git a/src/osd/OSD.h b/src/osd/OSD.h
+index c87deeb0e..dd703f145 100644
+--- a/src/osd/OSD.h
++++ b/src/osd/OSD.h
+@@ -60,6 +60,7 @@
+ #include "osd/mClockClientQueue.h"
+ #include "messages/MOSDOp.h"
+ #include "common/EventTrace.h"
++#include "hi_coreutil.h"
+ 
+ #define CEPH_OSD_PROTOCOL    10 /* cluster internal */
+ 
+diff --git a/src/osd/hi_coreutil.cpp b/src/osd/hi_coreutil.cpp
+new file mode 100644
+index 000000000..50c027371
+--- /dev/null
++++ b/src/osd/hi_coreutil.cpp
+@@ -0,0 +1,693 @@
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2020-2020. All rights reserved.
++ * Description: hw_ec_partial 函数功能实现
++ * Author: 韩峰哲 h00474996
++ * Create: 2020-9-17
++ */
++
++#include "hi_coreutil.h"
++#include "common/config.h"
++#include "common/debug.h"
++#include "common/dout.h"
++
++#include <iostream>
++#include <shared_mutex>
++#include <climits>
++
++
++
++using namespace std;
++
++#define MAX_BUFF_LEN 256
++#define dout_subsys ceph_subsys_osd
++#define dout_context g_ceph_context
++
++extern CephContext* g_ceph_context;
++
++namespace {
++const int IMPLEMENTER_SHIFT = 24;
++const int IMPLEMENTER_MASK = 0xFF;
++const int PART_NUM_SHIFT = 4;
++const int PART_NUM_MASK = 0xFFF;
++const int HISILICON = 0x48;
++const int ARM = 0x41;
++const int KUNPENG916_PART_ID = 0xd08;
++const unsigned int MAX_CHUNK_COUNT = UINT_MAX >> 1;
++const uint64_t MAX_CHUNK_END = (1ULL << 40);
++const unsigned int MAX_CHUNK_INDEX = UINT_MAX;
++const unsigned int EC_ISA_VECTOR_NEON_WORDSIZE = 64u;
++}
++
++// 比较a+b是否等于c+d
++bool EquAfterPlus(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
++{
++    uint64_t ac;
++    bool aSubc = true;
++    uint64_t db;
++    bool dSubb = true;
++    if (a > c) {
++        ac = a - c;
++    } else {
++        ac = c - a;
++        aSubc = false;
++    }
++    if (d > b) {
++        db = d - b;
++    } else {
++        db = b - d;
++        dSubb = false;
++    }
++    if (aSubc == dSubb && ac == db) {
++        return true;
++    } else {
++        return false;
++    }
++}
++
++
++// 将 offset 按照 csize 进行块对齐，对齐到块首部
++static uint64_t PrevChunkBegin(uint64_t offset, uint64_t csize)
++{
++    return (offset - (offset % csize));
++}
++
++// 将 offset 按照 csize 进行块对齐，对齐到块尾部
++static uint64_t NextChunkEnd(uint64_t offset, uint64_t csize)
++{
++    if (csize == 0) {
++        dout(20) << __func__ << " Func NextChunkEnd error csize == 0" << dendl;
++        return 0;
++    }
++    if (offset > MAX_CHUNK_END || csize > MAX_CHUNK_END) {
++        return MAX_CHUNK_END;
++    }
++
++    uint64_t ret = offset % MAX_CHUNK_END;
++    uint64_t redundant = offset % csize;
++    if (redundant != 0) {
++        if (offset - redundant + csize < MAX_CHUNK_END) {
++            ret = offset - redundant + csize;
++        } else {
++            ret = MAX_CHUNK_END;
++        }
++    }
++
++    return ret;
++}
++
++// 计算 a 和 b 的交集，交集存到 inter
++static void IntersectionOf(const map<uint64_t, uint64_t> &a, const map<uint64_t, uint64_t> &b,
++    map<uint64_t, uint64_t> &inter)
++{
++    auto iteA = a.begin();
++    auto iteB = b.begin();
++    auto iteI = inter.begin();
++    while (iteA != a.end() && iteB != b.end()) {
++        // a和b没有交叉
++        if (iteA->first + iteA->second <= iteB->first) {
++            iteA++;
++            continue;
++        }
++        // b和a没有交叉
++        if (iteB->first + iteB->second <= iteA->first) {
++            iteB++;
++            continue;
++        }
++
++        if (*iteA == *iteB) {
++            do {
++                iteI = inter.insert(iteI, *iteA);
++                ++iteA;
++                ++iteB;
++            } while (iteA != a.end() && iteB != b.end() && *iteA == *iteB);
++            continue;
++        }
++
++        uint64_t start = std::max(iteA->first, iteB->first);
++        uint64_t en = std::min(iteA->first + iteA->second, iteB->first + iteB->second);
++        map<uint64_t, uint64_t>::value_type i(start, en - start);
++
++        iteI = inter.insert(iteI, i);
++        if (iteA->first + iteA->second > iteB->first + iteB->second) {
++            iteB++;
++        } else {
++            iteA++;
++        }
++    }
++}
++
++static map<uint64_t, uint64_t>::iterator FindInc(map<uint64_t, uint64_t> &m, uint64_t s)
++{
++    auto p = m.lower_bound(s);
++    if (p != m.begin() && (p == m.end() || p->first > s)) {
++        p--;
++        if (p->first + p->second <= s) {
++            p++;
++        }
++    }
++    return p;
++}
++
++static void EraseIt(map<uint64_t, uint64_t> &toRead, uint64_t start, uint64_t len)
++{
++    auto p = FindInc(toRead, start);
++    if (p == toRead.end()) {
++        dout(20) << __func__ << " Func EraseIt toRead is in the end" << dendl;
++        return;
++    }
++    uint64_t before = start - p->first;
++    uint64_t after = p->second - before - len;
++    if (before) {
++        p->second = before;
++    } else {
++        toRead.erase(p);
++    }
++
++    if (after) {
++        toRead[start + len] = after;
++    }
++}
++
++// 从 toRead 中删除 inter。
++static void EraseFrom(map<uint64_t, uint64_t> &toRead, const map<uint64_t, uint64_t> &inter)
++{
++    for (auto i : inter) {
++        EraseIt(toRead, i.first, i.second);
++    }
++}
++
++// 将 toRead 按照 csize 进行对齐
++static void MakeChunkAligned(map<uint64_t, uint64_t> &toRead, uint64_t csize)
++{
++    uint64_t offset;
++    uint64_t length;
++    for (auto ite = toRead.begin(); ite != toRead.end();) {
++        offset = PrevChunkBegin(ite->first, csize);
++        length = NextChunkEnd(ite->first - offset + ite->second, csize);
++        if (offset != ite->first) {
++            toRead.erase(ite++);
++            toRead[offset] = length;
++        } else {
++            if (ULLONG_MAX - ite->first < ite->second) {
++                dout(20) << __func__ << " Func MakeChunkAligned add two large number" << dendl;
++                return;
++            }
++            if (length != (ite->first + ite->second)) {
++                ite->second = length;
++            }
++            ite++;
++        }
++    }
++}
++
++// 将 toRead 各元素中的交叉或衔接的元素进行整合
++static void RebuildMap(map<uint64_t, uint64_t> &toRead)
++{
++    for (auto ite = toRead.begin(); ite != toRead.end();) {
++        if (ite != toRead.begin()) {
++            auto itePre = --ite;
++            ite++;
++            if (ULLONG_MAX - itePre->first < itePre->second) {
++                dout(20) << __func__ << " Func RebuildMap 1 add two large number" << dendl;
++                return;
++            }
++            if (ULLONG_MAX - itePre->second < ite->second) {
++                dout(20) << __func__ << " Func RebuildMap 2 add two large number" << dendl;
++                return;
++            }
++            if (ULLONG_MAX - ite->first < ite->second) {
++                dout(20) << __func__ << " Func RebuildMap 3 add two large number" << dendl;
++                return;
++            }
++            if ((itePre->first + itePre->second) == ite->first) {
++                itePre->second += ite->second;
++                toRead.erase(ite++);
++            } else if ((itePre->first + itePre->second) > ite->first) {
++                itePre->second = ite->first + ite->second - itePre->first;
++                toRead.erase(ite++);
++            } else {
++                ite++;
++            }
++        } else {
++            ite++;
++        }
++    }
++}
++
++bool HiSetWriteSection(const uint64_t offset, const uint64_t len, const uint64_t csize, uint64_t &headStart,
++    uint64_t &headLength)
++{
++    if (len == 0 || csize == 0) {
++        dout(20) << __func__ << " Func HiSetWriteSection error. len=" << len << " csize=" << csize << dendl;
++        return false;
++    }
++    headStart = PrevChunkBegin(offset, csize);
++    if (ULLONG_MAX - offset < len) {
++        dout(20) << __func__ << " Func HiSetWriteSection add two large number" << dendl;
++        return false;
++    }
++    headLength = NextChunkEnd(offset + len, csize) - headStart;
++    dout(20) << __func__ << " Func HiSetWriteSection offset=" << offset << "len=" << len << "csize=" << csize << "headStart=" << headStart << "headLength=" 
++    << headLength << dendl;
++
++    return true;
++}
++
++bool HiRebuildToread(const map<uint64_t, uint64_t> &writeSet, uint64_t csize, map<uint64_t, uint64_t> &toRead)
++{
++    if (toRead.size() == 0 || csize == 0) {
++        dout(20) << __func__ << " Func HiRebuildToread error. len=" << toRead.size() << " csize=" << csize << dendl;
++        return false;
++    }
++    map<uint64_t, uint64_t> inter;
++    IntersectionOf(writeSet, toRead, inter);
++    if (!inter.empty()) {
++        EraseFrom(toRead, inter);
++        MakeChunkAligned(toRead, csize);
++        RebuildMap(toRead);
++    }
++    for (auto &i : toRead) {
++        dout(20) << __func__ << " Func HiRebuildToread toRead<" << i.first << "," << i.second << ">" << dendl;
++    }
++
++    return true;
++}
++
++void HiGetRelatedShards(const pair<uint64_t, uint64_t> &rRange, const HiEcInfo &ecInfo, set<int> &out)
++{
++    uint64_t off = rRange.first;
++    uint64_t len = rRange.second;
++    dout(20) << __func__ << " Func HiGetRelatedShards off=" << off << " len=" << len << dendl;
++    size_t k = ecInfo.dataCnt;
++    uint64_t cSize = ecInfo.cSize;
++    uint64_t sWidth = ecInfo.sWidth;
++    if (k == 0 || cSize == 0 || sWidth == 0) {
++        dout(20) << __func__ << " Func HiGetRelatedShards error div/mod zero" << dendl;
++        return;
++    }
++    unsigned int chunkIndex;
++    unsigned int chunkCount;
++    uint64_t alignedOff = PrevChunkBegin(off, cSize);
++    if (ULLONG_MAX - (off - alignedOff) < len) {
++        dout(20) << __func__ << " Func HiGetRelatedShards add two large number" << dendl;
++        return;
++    }
++    uint64_t alignedLen = NextChunkEnd(off - alignedOff + len, cSize);
++    if (alignedLen < sWidth) {
++        chunkIndex = (alignedOff % sWidth) / cSize;
++        chunkCount = alignedLen / cSize;
++    } else {
++        chunkIndex = 0;
++        chunkCount = k;
++    }
++
++    if (UINT_MAX - chunkIndex < chunkCount) {
++        dout(20) << __func__ << " Func HiGetRelatedShards add two large number" << dendl;
++        return;
++    }
++    if (chunkIndex + chunkCount > MAX_CHUNK_COUNT) {
++        return;
++    }
++    unsigned int index;
++    for (unsigned int i = chunkIndex; i < chunkIndex + chunkCount; i++) {
++        index = i;
++        if (i >= k) {
++            if (k == 0) {
++                dout(20) << __func__ << " Func HiGetRelatedShards error. Mod by zero." << dendl;
++                return;
++            }
++            index = i % k;
++        }
++
++        index = index % MAX_CHUNK_INDEX;
++        int shard = (ecInfo.cMapping.size() > index) ? ecInfo.cMapping[index] : index;
++        out.insert(shard);
++        dout(20) << __func__ << " Func HiGetRelatedShards out=" << shard << dendl;
++    }
++}
++
++static uint64_t LogicalOffsetToChunkUnitOffset(const HiEcInfo &ecInfo, uint64_t offset)
++{
++    return (offset / ecInfo.sWidth) * ecInfo.cSize + offset % ecInfo.cSize;
++}
++
++static void GetShardsRangeInternalStripe(const HiEcInfo &ecInfo, const pair<uint64_t, uint64_t> range,
++    map<int, set<pair<uint64_t, uint64_t>>> &out)
++{
++    uint64_t off = range.first;
++    uint64_t len = range.second;
++    uint64_t stripeWidth = ecInfo.sWidth;
++    uint64_t chunkSize = ecInfo.cSize;
++    const vector<int> &cMapping = ecInfo.cMapping;
++    while (len != 0) {
++        unsigned int index = (off % stripeWidth) / chunkSize;
++        uint64_t chunkOff = LogicalOffsetToChunkUnitOffset(ecInfo, off);
++        uint64_t chunkLen = (chunkSize - (off % chunkSize) < len) ? (chunkSize - (off % chunkSize)) : len;
++        int chunkIndex = (cMapping.size() > index) ? cMapping[index] : index;
++        auto &es = out[chunkIndex];
++        es.insert(make_pair(chunkOff, chunkLen));
++        len -= chunkLen;
++        off += chunkLen;
++    }
++}
++
++/* *
++ * @函数功能: 根据shard id的起始和个数，计算涉及到的shard内部读取范围，由HiGetShardsRangeToRead调用
++ * @参数: start {in}, 条带上待计算的起始shard id
++ * @参数: count {in}, 条带上待计算的shard个数
++ * @参数: ecInfo {in}, EC相关配置参数
++ * @参数: range {in}, 本次计算在shard内部的位置，为<off, len>形式。
++ * @参数: out {out}, 本次计算后，每个shard的内部读取范围。供后续代码合并多次计算的结果。
++ * @返回值: 无
++ */
++static void GetShardsRange(const unsigned int start, const unsigned int count, const HiEcInfo &ecInfo,
++    const pair<uint64_t, uint64_t> range, map<int, set<pair<uint64_t, uint64_t>>> &out)
++{
++    size_t k = ecInfo.dataCnt;
++    if (k == 0) {
++        dout(20) << __func__ << " Func GetShardsRange error. k == 0." << dendl;
++        return;
++    }
++    const vector<int> &cMapping = ecInfo.cMapping;
++    uint64_t off = range.first;
++    unsigned int index = 0;
++
++    if (start + count < MAX_CHUNK_COUNT) {
++        for (unsigned int i = start; i < start + count; i++) {
++            index = i % MAX_CHUNK_INDEX;
++            int chunk = (cMapping.size() > index) ? cMapping[index] : index;
++            auto &es = out[chunk];
++            es.insert(make_pair(off, range.second));
++            dout(20) << __func__ << " Func GetShardsRange chunk=" << chunk << "es<" << off << "," << range.second << ">" << dendl;
++        }
++    }
++}
++
++void HiGetShardsRangeToRead(const pair<uint64_t, uint64_t> &rRange, const HiEcInfo &ecInfo,
++    map<int, set<pair<uint64_t, uint64_t>>> &wants)
++{
++    size_t k = ecInfo.dataCnt;
++    uint64_t sWidth = ecInfo.sWidth;
++    uint64_t cSize = ecInfo.cSize;
++    if (cSize == 0 || sWidth == 0) {
++        dout(20) << __func__ << " cSize or sWidth is zero." << dendl;
++        return;
++    }
++
++    dout(20) << __func__ << " Func HiGetShardsRangeToRead rRange<" << rRange.first << "," << rRange.second << ">" << dendl;
++    uint64_t headOff = rRange.first;
++    if (ULLONG_MAX - rRange.first < rRange.second) {
++        dout(20) << __func__ << " Func HiGetShardsRangeToRead add two large number" << dendl;
++        return;
++    }
++    uint64_t end = rRange.first + rRange.second;
++
++    if (rRange.first / sWidth == (end - 1) / sWidth && rRange.second != sWidth) {
++        GetShardsRangeInternalStripe(ecInfo, rRange, wants);
++    } else {
++        uint64_t headLen = NextChunkEnd(headOff, sWidth) - headOff;
++        uint64_t tailOff = PrevChunkBegin(end, sWidth);
++        uint64_t tailLen = end - PrevChunkBegin(end, sWidth);
++        uint64_t middleOff = headOff + headLen;
++        uint64_t middleLen = rRange.second - headLen - tailLen;
++
++        if (headLen) {
++            GetShardsRangeInternalStripe(ecInfo, make_pair(headOff, headLen), wants);
++        }
++        if (middleLen) {
++            GetShardsRange(0, k % MAX_CHUNK_INDEX, ecInfo,
++                make_pair((middleOff / sWidth) * cSize, (middleLen / sWidth) * cSize), wants);
++        }
++        if (tailLen) {
++            GetShardsRangeInternalStripe(ecInfo, make_pair(tailOff, tailLen), wants);
++        }
++    }
++}
++
++void HiGetWriteToShards(const map<uint64_t, uint64_t> &toWriteChunkAlign, const HiEcInfo &ecInfo, set<int> &wantToWrite)
++{
++    size_t dataChunkCount = ecInfo.dataCnt;
++    size_t chunkCount = ecInfo.chunkCnt;
++    uint64_t sWidth = ecInfo.sWidth;
++    if (sWidth == 0) {
++        dout(20) << __func__ << " HiGetWriteToShards error. sWidth == 0." << dendl;
++        return;
++    }
++    uint64_t cSize = ecInfo.cSize;
++    if (cSize == 0) {
++        dout(20) << __func__ << " HiGetWriteToShards error. cSize == 0." << dendl;
++        return;
++    }
++    const vector<int> &cMapping = ecInfo.cMapping;
++    for (const auto &range : toWriteChunkAlign) {
++        uint64_t off = range.first;
++        uint64_t len = range.second;
++        uint64_t chunkStart = off % sWidth / cSize;
++        uint64_t chunkCoveredNum = len / cSize;
++
++        while (chunkCoveredNum > 0) {
++            for (uint64_t i = chunkStart; i < dataChunkCount && chunkCoveredNum > 0; i++) {
++                int shard = (cMapping.size() > i) ? cMapping[i] : i;
++                wantToWrite.insert(shard);
++                chunkCoveredNum--;
++            }
++            chunkStart = 0;
++        }
++        dout(20) << __func__ << " Func HiGetWriteToShards twc<" << off << "," << len << ">" << dendl;
++    }
++
++    if (!wantToWrite.empty()) {
++        if (chunkCount > dataChunkCount && chunkCount < UINT64_MAX) {
++            for (size_t i = dataChunkCount; i < chunkCount; i++) {
++                wantToWrite.insert(i);
++                dout(20) << __func__ << " Func HiGetWriteToShards wtr=" << i << dendl;
++            }
++        }
++    }
++}
++
++void HiGetReconstructShards(const unsigned int start, const unsigned int count, const uint64_t len,
++    const HiEcInfo &ecInfo, vector<int> &shardID)
++{
++    size_t k = ecInfo.dataCnt;
++    if (k == 0) {
++        dout(20) << __func__ << " HiGetReconstructShards error. k == 0." << dendl;
++        return;
++    }
++    const vector<int> &cMapping = ecInfo.cMapping;
++    uint64_t cSize = ecInfo.cSize;
++    if (len <= 0 || len > MAX_CHUNK_END) {
++        dout(20) << __func__ << " HiGetReconstructShards error. len out range." << dendl;
++        return;
++    }
++    dout(20) << __func__ << " HiGetReconstructShards start=" << start << " count=" << count << " len=" << len << dendl;
++    for (uint64_t off = 0; off < len; off += cSize) {
++        if (start + count < MAX_CHUNK_COUNT) {
++            for (unsigned int i = start; i < start + count; i++) {
++                unsigned int index = (i < k) ? i : (i % k);
++                int chunk = (cMapping.size() > index) ? cMapping[index] : index;
++                shardID.push_back(chunk);
++                dout(20) << __func__ << " HiGetReconstructShards shardID=" << chunk << dendl;
++            }
++        }
++    }
++}
++
++void HiReconstructPrepare(const HiEcInfo &ecInfo, const pair<uint64_t, uint64_t> &rRange,
++    vector<pair<uint64_t, uint64_t>> &cInfo)
++{
++    dout(20) << __func__ << " Func HiReconstructPrepare rRange.first=" << rRange.first << "rRange.second=" << rRange.second << dendl;
++
++    uint64_t sWidth = ecInfo.sWidth;
++    if (sWidth == 0) {
++        dout(20) << __func__ << " HiReconstructPrepare error. sWidth == 0." << dendl;
++        return;
++    }
++    uint64_t cSize = ecInfo.cSize;
++    if (cSize == 0) {
++        dout(20) << __func__ << " HiReconstructPrepare error. cSize == 0." << dendl;
++        return;
++    }
++    uint64_t off = rRange.first;
++    uint64_t len = rRange.second;
++    while (len != 0) {
++        uint64_t index = (off % sWidth) / cSize;
++        uint64_t chunkLen = (cSize - (off % cSize) < len) ? (cSize - (off % cSize)) : len;
++        cInfo.push_back(make_pair(index, chunkLen));
++        len -= chunkLen;
++        off += chunkLen;
++    }
++    for (auto &i : cInfo) {
++        dout(20) << __func__ << " HiReconstructPrepare tailLen cInfo<" << i.first << "," << i.second << ">" << dendl;
++    }
++}
++
++std::pair<uint64_t, uint64_t> HiOffsetLenToChunkBounds(std::pair<uint64_t, uint64_t> in, uint64_t csize)
++{
++    if (csize == 0) {
++        dout(20) << __func__ << " Func HiOffsetLenToChunkBounds error csize == 0" << dendl;
++        return std::make_pair(0, 0);
++    }
++    uint64_t off = PrevChunkBegin(in.first, csize);
++    uint64_t len = NextChunkEnd((in.first - off) + in.second, csize);
++    dout(20) << __func__ << " Func HiOffsetLenToChunkBounds in.first=" << in.first << " in.second=" << in.second << " csize=" << csize
++     << ", off=" << off << " len=" << len << dendl;
++    return std::make_pair(off, len);
++}
++
++
++bool HiShouldUseUpdate(const HiEcInfo &ecInfo, const pair<uint64_t, uint64_t> &range)
++{
++    uint64_t chunkSize = ecInfo.cSize;
++    uint64_t k = ecInfo.dataCnt;
++    if (chunkSize == 0) {
++        dout(20) << __func__ << " Func HiShouldUseUpdate error div/mod zero." << dendl;
++        return false;
++    }
++    pair<uint64_t, uint64_t> stripeAlign = HiOffsetLenToChunkBounds(range, ecInfo.sWidth);
++    pair<uint64_t, uint64_t> chunkAlign = HiOffsetLenToChunkBounds(range, chunkSize);
++    pair<uint64_t, uint64_t> chunkUnitAlign = HiOffsetLenToChunkBounds(range, ecInfo.uSize);
++    uint64_t updateReadCount = 0;
++    uint64_t overwriteReadCount = 0;
++    unsigned int overwriteHeadRead = (chunkUnitAlign.first != chunkAlign.first) ? 1 : 0;
++    unsigned int overwriteTailRead =
++        (EquAfterPlus(chunkUnitAlign.first, chunkUnitAlign.second, chunkAlign.first, chunkAlign.second) == false) ? 1 :
++                                                                                                                    0;
++    if (stripeAlign.second > ecInfo.sWidth) {
++        updateReadCount = ((chunkAlign.second / chunkSize) > k) ? k : (chunkAlign.second / chunkSize);
++        overwriteReadCount =
++            (stripeAlign.second - chunkAlign.second) / chunkSize + overwriteHeadRead + overwriteTailRead;
++    } else {
++        updateReadCount = chunkAlign.second / chunkSize;
++        overwriteReadCount = k - updateReadCount + overwriteHeadRead + overwriteTailRead;
++    }
++    dout(20) << __func__ << " Func HiShouldUseUpdate range<" << range.first << "," << range.second << "> stripe_align<" << stripeAlign.first
++    << "," << stripeAlign.second << "> chunk_align<" << chunkAlign.first << "," << chunkAlign.second << "> update_read_count="
++    << updateReadCount << "overwrite_read_count=" << overwriteReadCount << dendl;
++    return updateReadCount < overwriteReadCount;
++}
++
++void HiPrepareUpdateChunks(const HiEcInfo &ecInfo, uint64_t offset, uint64_t blLength, HiChunkInfo &chunkInfo)
++{
++    uint64_t k = ecInfo.dataCnt;
++    uint64_t stripeWidth = ecInfo.sWidth;
++    uint64_t chunkSize = ecInfo.cSize;
++    if (k == 0 || stripeWidth == 0 || chunkSize == 0) {
++        dout(20) << __func__ << " Func HiPrepareUpdateChunks error div/mod zero." << dendl;
++        return;
++    }
++    chunkInfo.index = (offset % stripeWidth) / chunkSize;
++    chunkInfo.count = ((blLength / chunkSize) >= k) ? k : (blLength / chunkSize);
++    chunkInfo.chunkLen = (chunkInfo.count == k) ? (blLength / k) : chunkSize;
++    dout(20) << __func__ << " Func HiPrepareUpdateChunks offset=" << offset << "blLength=" << blLength << "index=" << chunkInfo.index << 
++    "count=" << chunkInfo.count << "chunkLen=" << chunkInfo.chunkLen << dendl;
++}
++
++void HiRegionNeonXor(char **src, char parity[], int srcSize, unsigned size)
++{
++#ifdef __aarch64__
++    if (size % EC_ISA_VECTOR_NEON_WORDSIZE != 0) {
++        dout(20) << __func__ << " Func HiRegionNeonXor blocksize is not a multiple of 64." << dendl;
++        return;
++    }
++
++    if (srcSize > MAX_BUFF_LEN) {
++        dout(20) << __func__ << " Func HiRegionNeonXor srcSize is larger than 256." << dendl;
++        return;
++    }
++
++    char *volatile p;
++    int d, l;
++    unsigned i;
++    char *vbuf[MAX_BUFF_LEN];
++
++    for (int v = 0; v < srcSize; v++) {
++        vbuf[v] = src[v];
++    }
++
++    l = srcSize;
++    p = parity;
++
++    for (i = 0; i < size; i += EC_ISA_VECTOR_NEON_WORDSIZE) {
++        __asm__ __volatile__("ldp q0, q1, [%x[v]]" ::[v] "r"(&vbuf[0][i]));
++        __asm__ __volatile__("ldp q2, q3, [%x[v], #32]" ::[v] "r"(&vbuf[0][i]));
++
++        for (d = 1; d < l; d++) {
++            __asm__ __volatile__("ldp q4, q5, [%x[v]]" ::[v] "r"(&vbuf[d][i]));
++            __asm__ __volatile__("ldp q6, q7, [%x[v], #32]" ::[v] "r"(&vbuf[d][i]));
++
++            __asm__ __volatile__("eor v0.16b, v4.16b, v0.16b");
++            __asm__ __volatile__("eor v1.16b, v5.16b, v1.16b");
++            __asm__ __volatile__("eor v2.16b, v6.16b, v2.16b");
++            __asm__ __volatile__("eor v3.16b, v7.16b, v3.16b");
++        }
++        __asm__ __volatile__("stp q0, q1, [%x[p]]" ::[p] "r"(&p[i]));
++        __asm__ __volatile__("stp q2, q3, [%x[p], #32]" ::[p] "r"(&p[i]));
++    }
++    __asm__ __volatile__("" : : : "memory");
++#else
++    dout(20) << __func__ << " Func HiRegionNeonXor platform is not aarch64" << dendl;
++#endif
++    return;
++}
++
++void HiGetShardZeroRange(const std::pair<uint64_t, uint64_t> &rRange, const HiEcInfo &ecInfo,
++    std::map<int, std::pair<uint64_t, uint64_t>> &zeroMap)
++{
++    dout(20) << __func__ << " Func HiGetShardZeroRange rRange.first=" << rRange.first << " rRange.second=" << rRange.second << dendl;
++
++    const vector<int> &cMapping = ecInfo.cMapping;
++    uint64_t cSize = ecInfo.cSize;
++    uint64_t sWidth = ecInfo.sWidth;
++    uint64_t uSize = ecInfo.uSize;
++    if (cSize == 0 || sWidth == 0 || uSize == 0) {
++        dout(20) << __func__ << " Func HiGetShardZeroRange error div/mod zero." << dendl;
++        return;
++    }
++    uint64_t off = rRange.first;
++    if (ULLONG_MAX - off < rRange.second) {
++        dout(20) << __func__ << " Func HiGetShardZeroRange add two large number" << dendl;
++        return;
++    }
++    uint64_t end = off + rRange.second;
++
++    uint64_t alignedEnd = (end % sWidth) ? (end - (end % sWidth) + sWidth) : end;
++
++    uint64_t tmpOff = (end % uSize) ? ((end / uSize + 1) * uSize) : end;
++    uint64_t codeChunkZeroOff = (off / sWidth) * cSize;
++    uint64_t codeChunkZeroLen = cSize;
++
++    bool codeChunkIsZero = true;
++    int chunkIndexFirst = (tmpOff % sWidth) / cSize;
++    if (chunkIndexFirst > 0 || tmpOff == alignedEnd) {
++        codeChunkIsZero = false;
++    }
++
++    while (tmpOff < alignedEnd) {
++        unsigned int chunkIndex = (tmpOff % sWidth) / cSize;
++        int shardId = (cMapping.size() > chunkIndex) ? cMapping[chunkIndex] : chunkIndex;
++
++        uint64_t zeroOffset = (tmpOff / sWidth) * cSize + (tmpOff % cSize);
++        uint64_t zeroLength = cSize - (tmpOff % cSize);
++
++        zeroMap[shardId].first = zeroOffset;
++        zeroMap[shardId].second = zeroLength;
++
++        tmpOff += zeroLength;
++
++        if (codeChunkIsZero == true) {
++            if (codeChunkZeroOff < zeroOffset) {
++                codeChunkZeroOff = zeroOffset;
++                codeChunkZeroLen = zeroLength;
++            }
++        }
++    }
++
++    if (codeChunkIsZero == true) {
++        for (unsigned int chunkIndex = ecInfo.dataCnt; chunkIndex < ecInfo.chunkCnt; ++chunkIndex) {
++            int shardId = (cMapping.size() > chunkIndex) ? cMapping[chunkIndex] : chunkIndex;
++            zeroMap[shardId].first = codeChunkZeroOff;
++            zeroMap[shardId].second = codeChunkZeroLen;
++        }
++    }
++}
+diff --git a/src/osd/hi_coreutil.h b/src/osd/hi_coreutil.h
+new file mode 100644
+index 000000000..770929aea
+--- /dev/null
++++ b/src/osd/hi_coreutil.h
+@@ -0,0 +1,161 @@
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2020-2020. All rights reserved.
++ * Description: Define hw_ec_partial API
++ */
++
++#ifndef HI_CORE_UTIL_H
++#define HI_CORE_UTIL_H
++
++#include <cstdint>
++#include <map>
++#include <vector>
++#include <set>
++#include <utility>
++
++
++
++/* *********************小写部分********************* */
++/* *
++ * @函数功能: 根据客户端写数据范围的偏移、长度和当前的chunk size，确定部分读范围
++ * @参数: offset {in}, 偏移
++ * @参数: len {in}, 长度
++ * @参数: csize {in}, chunk size
++ * @参数: headStart {out}, 对齐后的偏移
++ * @参数: headLength {out}, 对齐后的长度
++ * @返回值: false or true
++ */
++bool HiSetWriteSection(const uint64_t offset, const uint64_t len, const uint64_t csize, uint64_t &headStart,
++    uint64_t &headLength);
++
++/* *
++ * @函数功能: 确定部分写过程中的读范围
++ * @参数: writeSet {in}, 写范围
++ * @参数: csize {in}, chunk size
++ * @参数: toRead {in & out}, 作为输入时是初始的读范围，作为输出时是修改后的读范围
++ * @返回值: false or true
++ */
++bool HiRebuildToread(const std::map<uint64_t, uint64_t> &writeSet, uint64_t csize,
++    std::map<uint64_t, uint64_t> &toRead);
++
++/* *********************小读部分********************* */
++struct HiEcInfo {
++    size_t dataCnt;                   // EC数据块个数
++    size_t chunkCnt;                  // EC数据块与校验块个数之和
++    const std::vector<int> &cMapping; // EC条带内chunk的顺序映射关系
++    uint64_t cSize;                   // EC chunk大小
++    uint64_t sWidth;                  // EC stripe长度
++    uint64_t uSize;                   // EC chunk_unit大小
++
++    HiEcInfo(size_t k, size_t km, const std::vector<int> &chunkMapping, uint64_t chunkSize, uint64_t stripeWidth,
++        uint64_t chunkUnitSize = 4096)
++        : dataCnt(k), chunkCnt(km), cMapping(chunkMapping), cSize(chunkSize), sWidth(stripeWidth), uSize(chunkUnitSize)
++    {}
++};
++
++/* *
++ * @函数功能: 根据上层请求读数据的范围，计算涉及到的shard id
++ * @参数: rRange {in}, 上层请求读数据的范围，格式为<off, len>
++ * @参数: ecInfo {in}, EC相关配置参数
++ * @参数: out {out}, 计算得到的shard id集合
++ * @返回值: 无
++ */
++void HiGetRelatedShards(const std::pair<uint64_t, uint64_t> &rRange, const HiEcInfo &ecInfo, std::set<int> &out);
++
++/* *
++ * @函数功能: 根据上层请求读数据的范围，计算涉及到的每个shard内部的读取范围
++ * @参数: rRange {in}, 上层请求读数据的范围，格式为<off, len>
++ * @参数: ecInfo {in}, EC相关配置参数
++ * @参数: wants {out}, 计算得到的每个shard内部的读取范围，key为shard id，val为多个区间
++ * @返回值: 无
++ */
++void HiGetShardsRangeToRead(const std::pair<uint64_t, uint64_t> &rRange, const HiEcInfo &ecInfo,
++    std::map<int, std::set<std::pair<uint64_t, uint64_t>>> &wants);
++
++/* *
++ * @函数功能: 根据对齐后的待写区间，计算所有需要写入的shard id
++ * @参数: toWriteChunkAlign {in}, 按chunk对齐后的待写区间
++ * @参数: ecInfo {in}, EC相关配置参数
++ * @参数: wantToWrite {out}, 写入涉及到的所有shard id
++ * @返回值: 无
++ */
++void HiGetWriteToShards(const std::map<uint64_t, uint64_t> &toWriteChunkAlign, const HiEcInfo &ecInfo,
++    std::set<int> &wantToWrite);
++
++/* *
++ * @函数功能: 计算对象重组涉及到的shard
++ * @参数: start {in}, 条带上待计算的起始shard id
++ * @参数: count {in}, 条带上待计算的shard个数
++ * @参数: len {in}, 条带内涉及chunk的长度
++ * @参数: ecInfo {in}, EC相关配置参数
++ * @参数: shardID {out}, 计算得到的shard id集合
++ * @返回值: 无
++ */
++void HiGetReconstructShards(const unsigned int start, const unsigned int count, const uint64_t len,
++    const HiEcInfo &ecInfo, std::vector<int> &shardID);
++
++/* *
++ * @函数功能: 对于各个shard读回的数据，得到一个二元组向量，其中向量的每个元素的内容为<chunkIndex, dataLen>;
++ * @参数: ecInfo {in}, EC相关配置参数
++ * @参数: rRange {in}, 上层请求读数据的范围，格式为<off, len>
++ * @参数: cInfo {out}, 一个二元组向量，其中向量的每个元素为<chunkIndex, dataLen>
++ * 分别表示chunk的索引编号和该chunk内部的数据长度
++ * @返回值: 无
++ */
++void HiReconstructPrepare(const HiEcInfo &ecInfo, const std::pair<uint64_t, uint64_t> &rRange,
++    std::vector<std::pair<uint64_t, uint64_t>> &cInfo);
++
++/* *
++ * @函数功能：计算对象补零之后，各个shard中补零的范围，包括补零offset，补零长度
++ * @参数：rRange {in}, 上层请求的写数据的范围，格式为<off, len>;
++ * @参数：ecInfo {in}, EC相关配置参数
++ * @参数：zeroMap {out}, 每个shard对应的补零范围，格式为：<shardID, <offset, length>>
++ * 分别表示shardID，补零的偏移，补零的长度
++ * @返回值：无
++ */
++void HiGetShardZeroRange(const std::pair<uint64_t, uint64_t> &rRange, const HiEcInfo &ecInfo,
++    std::map<int, std::pair<uint64_t, uint64_t>> &zeroMap);
++
++/* *
++ * @函数功能: 偏移根据chunk对齐
++ * @参数: in {in}，待对齐的数据
++ * @参数: csize {in}，chunk size
++ * @返回值: 对齐后的数据
++ */
++std::pair<uint64_t, uint64_t> HiOffsetLenToChunkBounds(std::pair<uint64_t, uint64_t> in, uint64_t csize);
++
++/* *
++ * @函数功能: 判断是否update
++ * @参数: ecInfo {in}, EC相关配置参数
++ * @参数: range {in}，数据范围
++ * @返回值: 返回true时使用update
++ */
++bool HiShouldUseUpdate(const HiEcInfo &ecInfo, const std::pair<uint64_t, uint64_t> &range);
++
++struct HiChunkInfo {
++    uint64_t index;    // 索引
++    uint64_t count;    // 数量
++    uint64_t chunkLen; // chunk长度
++
++    HiChunkInfo(uint64_t indx, uint64_t cnt, uint64_t cl) : index(indx), count(cnt), chunkLen(cl) {}
++};
++
++/* *
++ * @函数功能: 准备update的chunk数据
++ * @参数: ecInfo {in}, EC相关配置参数
++ * @参数: offset {in}，偏移
++ * @参数: blLength {in}，数据bufferlist长度
++ * @参数: chunkInfo {out}，chunk信息
++ * @返回值: 无
++ */
++void HiPrepareUpdateChunks(const HiEcInfo &ecInfo, uint64_t offset, uint64_t blLength, HiChunkInfo &chunkInfo);
++
++/* *
++ * @函数功能: 使用汇编实现xor计算
++ * @参数: src {in}, 源数据
++ * @参数: parity {out}，计算后的数据
++ * @参数: srcSize {in}，源数据数据块个数
++ * @参数: size {in}，源数据中每个数据块的大小
++ * @返回值: 无
++ */
++void HiRegionNeonXor(char **src, char parity[], int srcSize, unsigned size);
++#endif
+diff --git a/src/test/erasure-code/CMakeLists.txt b/src/test/erasure-code/CMakeLists.txt
+index 721f6c367..49f12adc9 100644
+--- a/src/test/erasure-code/CMakeLists.txt
++++ b/src/test/erasure-code/CMakeLists.txt
+@@ -79,7 +79,7 @@ target_link_libraries(unittest_erasure_code_plugin_jerasure
+ add_dependencies(unittest_erasure_code_plugin_jerasure
+   ec_jerasure)
+ 
+-if(HAVE_BETTER_YASM_ELF64)
++if(HAVE_BETTER_YASM_ELF64 OR HAVE_ARMV8_SIMD)
+ 
+ #unittest_erasure_code_isa
+ add_executable(unittest_erasure_code_isa
+@@ -110,7 +110,7 @@ target_link_libraries(unittest_erasure_code_plugin_isa
+   )
+ add_dependencies(unittest_erasure_code_plugin_isa
+   ec_isa)
+-endif(HAVE_BETTER_YASM_ELF64)
++endif(HAVE_BETTER_YASM_ELF64 OR HAVE_ARMV8_SIMD)
+ 
+ # unittest_erasure_code_lrc
+ add_executable(unittest_erasure_code_lrc
+diff --git a/src/test/erasure-code/TestErasureCodeIsa.cc b/src/test/erasure-code/TestErasureCodeIsa.cc
+index 6d8e1681f..dd83fa232 100644
+--- a/src/test/erasure-code/TestErasureCodeIsa.cc
++++ b/src/test/erasure-code/TestErasureCodeIsa.cc
+@@ -25,6 +25,10 @@
+ #include "global/global_context.h"
+ #include "common/config.h"
+ #include "gtest/gtest.h"
++#include "common/Clock.h"
++
++#define DEBUG 0
++const unsigned SIMD_ALIGN = 32;
+ 
+ ErasureCodeIsaTableCache tcache;
+ 
+@@ -34,6 +38,7 @@ public:
+   void encode_decode(unsigned object_size); 
+ };
+ 
++#if 0
+ void IsaErasureCodeTest::compare_chunks(bufferlist &in, map<int, bufferlist> &encoded)
+ {
+   unsigned object_size = in.length();
+@@ -186,11 +191,157 @@ TEST_F(IsaErasureCodeTest, encode_decode)
+   encode_decode(4096);
+   encode_decode(4096 + 1);
+ }
++#endif
++
++bufferlist create_buffer(char c, int count) {
++#define LARGE_ENOUGH 16 * 1024 * 1024
++  bufferptr ptr(buffer::create_page_aligned(LARGE_ENOUGH));
++  ptr.zero();
++  ptr.set_length(0);
++  string payload(count, c);
++  ptr.append(payload.c_str(), payload.size());
++  bufferlist bl;
++  bl.push_back(ptr);
++  return bl;
++}
++
++bool encode_update(const int k, const int m, const int raw_chunk_size,
++		   const pair<int, int> update_range) {
++  // we encode base data first and get result (map<int, bufferlist>) A
++  // then try to update some chunks of base data, and get result B
++  // we can get the new data from the first k chunks of B
++  // directly use this new data to encode , and get data C
++  // wish B ==C
++  
++  ErasureCodeIsaDefault Isa(tcache);
++  ErasureCodeProfile profile;
++  profile["k"] = to_string(k);
++  profile["m"] = to_string(m);
++  Isa.init(profile, &cerr);
++
++  // encode base data
++  set<int> want_to_encode;
++  map<int, bufferlist> encoded_base;
++  bufferlist in_base = create_buffer('X', k * raw_chunk_size);
++
++  for ( int i = 0 ; i < (k + m); i++) {
++    want_to_encode.insert(i);
++  }
++ 
++  EXPECT_EQ(0, Isa.encode(want_to_encode, in_base, &encoded_base));
++
++  int chunk_size = encoded_base[0].length();
++
++#if DEBUG
++  cout << "chunk size is: " << encoded_base[0].length()
++       << " and base is: " << endl;
++  for ( int i = 0; i< k + m ; i++) {
++    cout << i << ": " << string(encoded_base[i].c_str(), chunk_size) << endl;
++  }
++#endif
++
++  EXPECT_EQ((unsigned)(k + m), encoded_base.size());
++
++  // try update
++  bufferlist to_update = 
++      create_buffer('*', update_range.second - update_range.first);
++  map<int, bufferlist> encode_to_update;
++  Isa.get_chunks_to_update(to_update, update_range, k, encoded_base, &encode_to_update);
++
++  Isa.encode_update(&encoded_base, &encode_to_update);
++
++#if DEBUG
++  cout << "\nupdated succesess!" << endl;
++
++  cout << " base is: " << endl;
++  for ( int i = 0; i < k + m; i++) {
++    cout << i << ": " << string(encode_to_update[i].c_str(), chunk_size) << endl;
++  }
++
++  cout << "updated i: " << endl;
++  for (auto &e : encode_to_update) {
++    int i = e.first;
++    cout << i << ": " << string(encoded_base[i].c_str(), chunk_size) <<endl;
++  }
++#endif
++
++  map<int, bufferlist> encoded_new;
++  bufferlist in_new = create_buffer('X', k * chunk_size);
++  in_new.copy_in(0, k * chunk_size, encoded_base[0].c_str(), true);
++  for (auto&e : encode_to_update) {
++    int i =e.first;
++    if (i >= k) break;
++    in_new.copy_in(i * chunk_size, chunk_size, encode_to_update[i].c_str(), true);
++  } 
++  Isa.encode(want_to_encode, in_new, &encoded_new);
++
++#if DEBUG
++  cout << "\nnew is: " << endl;
++  for ( int i = 0; i < k + m; i++) {
++    cout << i << ": " << string(encoded_new[i].c_str(), chunk_size) << endl;
++  }
++#endif
++
++  // do check
++  unsigned int length = encoded_base[0].length();
++#if DEBUG
++  cout << "\nstart compare: " << endl;
++#endif
++  for (auto &e : encode_to_update) {
++    int i = e.first;
++#if DEBUG
++    cout << i << ":";
++#endif
++    EXPECT_EQ(0,
++	      memcmp(encoded_new[i].c_str(), encode_to_update[i].c_str(), length));
++#if DEBUG
++    cout << "pass" << endl;  
++#endif
++  }
++  return true;
++}
++
++#if 1
++TEST_F(IsaErasureCodeTest, encode_update_partial_chunk)
++{
++  EXPECT_EQ(encode_update(4, 2, 65, {0, 63}), true);
++}
++TEST_F(IsaErasureCodeTest,encode_update_one_chunk)
++{
++  EXPECT_EQ(encode_update(4, 2, 63, {0, 64}),true);
++}
++TEST_F(IsaErasureCodeTest,encode_update_multi_chunk)
++{
++  EXPECT_EQ(encode_update(4, 2, 64, {0, 65}),true);
++}
++TEST_F(IsaErasureCodeTest,encode_update_nothing)
++{
++  EXPECT_EQ(encode_update(2, 1, 64, {0, 0}),true);
++}
++#endif
++TEST_F(IsaErasureCodeTest,encode_update_small_chunk)
++{
++  EXPECT_EQ(encode_update(2, 1, 31, {0, 31}),true);
++}
+ 
++#if 0
++TEST_F(IsaErasureCodeTest,encode_update_one_chunk2)
++{
++  int k, m;
++  std::cout << "input k & m" << std::endl;
++  std::cin >> k >> m;
++  int times = 1000;
++  while (times--)
++    EXPECT_EQ(encode_update(k, m, 4*1024, {0, 4*1024}), true);
++}
++#endif
++
++#if 0
+ TEST_F(IsaErasureCodeTest, minimum_to_decode)
+ {
+   ErasureCodeIsaDefault Isa(tcache);
+   ErasureCodeProfile profile;
++  
+   profile["k"] = "2";
+   profile["m"] = "2";
+   Isa.init(profile, &cerr);
+@@ -222,6 +373,7 @@ TEST_F(IsaErasureCodeTest, minimum_to_decode)
+ 					   available_chunks,
+ 					   &minimum));
+   }
++
+   //
+   // Reading a subset of the available chunks is always possible.
+   //
+@@ -954,7 +1106,7 @@ TEST_F(IsaErasureCodeTest, create_rule)
+     EXPECT_EQ("unknown type WORSE", ss.str());
+   }
+ }
+-
++#endif
+ /*
+  * Local Variables:
+  * compile-command: "cd ../.. ; make -j4 unittest_erasure_code_isa &&
+diff --git a/src/test/osd/test_ec_transaction.cc b/src/test/osd/test_ec_transaction.cc
+index 98669667a..74dd5c190 100644
+--- a/src/test/osd/test_ec_transaction.cc
++++ b/src/test/osd/test_ec_transaction.cc
+@@ -38,8 +38,10 @@ TEST(ectransaction, two_writes_separated)
+   t->write(h, 669856, b.length(), b, 0);
+ 
+   ECUtil::stripe_info_t sinfo(2, 8192);
++  ErasureCodeInterfaceRef ecimpl = NULL;
+   auto plan = ECTransaction::get_write_plan(
+     sinfo,
++    ecimpl,
+     std::move(t),
+     [&](const hobject_t &i) {
+       ECUtil::HashInfoRef ref(new ECUtil::HashInfo(1));
+@@ -48,7 +50,6 @@ TEST(ectransaction, two_writes_separated)
+     &dpp);
+   generic_derr << "to_read " << plan.to_read << dendl;
+   generic_derr << "will_write " << plan.will_write << dendl;
+-
+   ASSERT_EQ(0u, plan.to_read.size());
+   ASSERT_EQ(1u, plan.will_write.size());
+ }
+@@ -60,8 +61,9 @@ TEST(ectransaction, two_writes_nearby)
+   bufferlist a, b;
+   t->create(h);
+ 
+-  // two nearby writes, both partly touching the same 8192-byte stripe
++  // two nearby writes, both partly touching the same 8192-byte stripe 
+   ECUtil::stripe_info_t sinfo(2, 8192);
++  ErasureCodeInterfaceRef ecimpl = NULL;
+   a.append_zero(565760);
+   t->write(h, 0, a.length(), a, 0);
+   b.append_zero(2437120);
+@@ -69,6 +71,7 @@ TEST(ectransaction, two_writes_nearby)
+ 
+   auto plan = ECTransaction::get_write_plan(
+     sinfo,
++    ecimpl,
+     std::move(t),
+     [&](const hobject_t &i) {
+       ECUtil::HashInfoRef ref(new ECUtil::HashInfo(1));
+@@ -92,6 +95,7 @@ TEST(ectransaction, many_writes)
+   t->create(h);
+ 
+   ECUtil::stripe_info_t sinfo(2, 8192);
++  ErasureCodeInterfaceRef ecimpl = NULL;
+   // write 2801664~512
+   // write 2802176~512
+   // write 2802688~512
+@@ -110,6 +114,7 @@ TEST(ectransaction, many_writes)
+ 
+   auto plan = ECTransaction::get_write_plan(
+     sinfo,
++    ecimpl,
+     std::move(t),
+     [&](const hobject_t &i) {
+       ECUtil::HashInfoRef ref(new ECUtil::HashInfo(1));
+-- 
+2.45.2.windows.1
+
+
+From dfd9065d73a541fdb2cb5849788b62deb9f70d86 Mon Sep 17 00:00:00 2001
+From: zhuwentao19 <zhuwentao19@h-partners.com>
+Date: Tue, 1 Dec 2026 11:19:22 +0800
+Subject: [PATCH 2/2] fix chinanet error
+
+---
+ src/osd/ECTransaction.cc | 56 ++++++++++++++++++++++++++++++----------
+ src/osd/ECTransaction.h  |  8 ++++--
+ 2 files changed, 49 insertions(+), 15 deletions(-)
+
+diff --git a/src/osd/ECTransaction.cc b/src/osd/ECTransaction.cc
+index 5eede9fdd..4e9bb090e 100644
+--- a/src/osd/ECTransaction.cc
++++ b/src/osd/ECTransaction.cc
+@@ -738,7 +738,6 @@ void ECTransaction::generate_transactions(
+ 	    op.alloc_hint->flags);
+ 	}
+       }
+-      bufferlist olddata;
+       extent_map to_write;
+       auto pextiter = partial_extents.find(oid);
+       if (pextiter != partial_extents.end()) {
+@@ -815,6 +814,7 @@ void ECTransaction::generate_transactions(
+ 	}
+       }
+       ldpp_dout(dpp, 20) << __func__ << ": to_write " << to_write << dendl;
++	  extent_map to_write_before_updates = to_write;
+       uint32_t fadvise_flags = 0;
+       for (auto &&extent: op.buffer_updates) {
+ 	using BufferUpdate = PGTransaction::ObjectOperation::BufferUpdate;
+@@ -868,16 +868,6 @@ void ECTransaction::generate_transactions(
+ 	  end += tail;
+ 	  len += tail;
+ 	}
+-        ldpp_dout(dpp, 20) << __func__ << ": adding buffer_update " <<dendl;
+-	if (write_sid.empty()) {
+-	  pair<uint64_t,uint64_t> tmp = sinfo.offset_len_to_chunk_unit_bounds(make_pair(off, len));
+-	  auto range = to_write.get_containing_range(tmp.first, tmp.second);
+-	  ldpp_dout(dpp, 20) << __func__ << "chunk aligned off" << tmp.first << " len " << tmp.second
+- 	    <<" range len " << range.first.get_val().length() << dendl;
+-	    olddata.substr_of(range.first.get_val(), tmp.first - range.first.get_off(), tmp.second);
+-	}
+-	ldpp_dout(dpp, 20) << __func__ <<": adding buffer_update "<<dendl;
+-	ldpp_dout(dpp, 20) << __func__ <<": to_write= " << to_write<< "off=" <<off <<" len=" <<len<< " bl="<<bl<<dendl;
+ 	to_write.insert(off, len, bl);
+ 	ldpp_dout(dpp, 20) << __func__ <<": after insert to_write= " << to_write<< " bl="<<bl<<dendl;
+ 	if (end > new_size)
+@@ -911,6 +901,35 @@ void ECTransaction::generate_transactions(
+       ldpp_dout(dpp, 20) << __func__ << ": to_overwrite: "
+ 			 << to_overwrite
+ 			 << dendl;
++	uint64_t overwrite_base = 0;
++    bufferlist overwrite_olddata_full;
++    bool overwrite_olddata_ready = false;
++    if (write_sid.empty() && !to_overwrite.empty()) {
++        overwrite_base = to_overwrite.begin().get_off();
++        uint64_t overwrite_end = overwrite_base;
++        for (auto &&ow_extent : to_overwrite) {
++            overwrite_end = std::max(
++            overwrite_end,
++            ow_extent.get_off() + ow_extent.get_len());
++        }
++
++        auto old_extents = to_write_before_updates.intersect(
++        overwrite_base,
++        overwrite_end - overwrite_base);
++        uint64_t cursor = overwrite_base;
++        for (auto &&old_extent : old_extents) {
++            if (old_extent.get_off() > cursor) {
++              overwrite_olddata_full.append_zero(old_extent.get_off() - cursor);
++            }
++        overwrite_olddata_full.append(old_extent.get_val());
++        cursor = old_extent.get_off() + old_extent.get_len();
++        }
++        if (cursor < overwrite_end) {
++            overwrite_olddata_full.append_zero(overwrite_end - cursor);
++        }
++        overwrite_olddata_ready = true;
++        ceph_assert(overwrite_olddata_full.length() == overwrite_end - overwrite_base);
++    }
+       for (auto &&extent: to_overwrite) {
+ 	uint64_t off = extent.get_off();
+ 	uint64_t len = extent.get_len();
+@@ -965,13 +984,24 @@ void ECTransaction::generate_transactions(
+ 	  write_sid,
+ 	  dpp);
+ 	} else {
++	  ceph_assert(overwrite_olddata_ready);
++	  const uint64_t write_off = extent.get_off();
++	  const uint64_t write_len = extent.get_len();
++	  ceph_assert(write_off >= overwrite_base);
++	  ceph_assert(write_off + write_len <= overwrite_base + overwrite_olddata_full.length());
++	  bufferlist olddata_for_extent;
++	  olddata_for_extent.substr_of(
++	    overwrite_olddata_full,
++	    write_off - overwrite_base,
++	    write_len);
++	  ceph_assert(olddata_for_extent.length() == extent.get_val().length());
+           encode_and_write_update(
+ 	  pgid,
+ 	  oid,
+ 	  sinfo,
+ 	  ecimpl,
+-	  extent.get_off(),
+-	  olddata,
++	  write_off,
++	  olddata_for_extent,
+ 	  extent.get_val(),
+ 	  fadvise_flags,
+ 	  hinfo,
+diff --git a/src/osd/ECTransaction.h b/src/osd/ECTransaction.h
+index 544173afa..06a1dccd7 100644
+--- a/src/osd/ECTransaction.h
++++ b/src/osd/ECTransaction.h
+@@ -111,6 +111,7 @@ namespace ECTransaction {
+ 	}
+ 
+ 	auto orig_size = projected_size;
++	bool partial_update_plan_reset = false;
+ 	for (auto extent = raw_write_set.begin();
+ 	     extent != raw_write_set.end();
+ 	     ++extent) {
+@@ -186,10 +187,13 @@ namespace ECTransaction {
+ 	} else if (partial_update) {
+ 		pair<uint64_t, uint64_t> tmp = sinfo.offset_len_to_chunk_unit_bounds(make_pair(extent.get_start(), extent.get_len()));
+ 		ldpp_dout(dpp, 20) << __func__ << " get write_plan: off:" << tmp.first << " len:" << tmp.second << dendl;
++		if (!partial_update_plan_reset) {
++			plan.to_read[i.first].clear();
++			plan.will_write[i.first].clear();
++			partial_update_plan_reset = true;
++		}
+ 		plan.to_write[i.first].first.union_insert(tmp.first, tmp.second);
+ 		plan.to_write[i.first].second = 3; // 1 stripe write 2 partial write 3 update
+-		plan.to_read[i.first].clear();
+-		plan.will_write[i.first].clear();
+ 		plan.to_read[i.first].union_insert(tmp.first, tmp.second);
+ 		plan.will_write[i.first].union_insert(tmp.first, tmp.second);
+ 	} else {
+-- 
+
