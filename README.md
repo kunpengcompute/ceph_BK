@@ -29,6 +29,7 @@
 ├── ceph-17.2.x-ucx.patch                                   # SPDK IO加速 Ceph适配UCX的补丁
 ├── ceph-14.2.8-ec_turbo-release.patch                      # EC Turbo Ceph适配补丁
 ├── ceph-ecturbo-optimization.patch                         # EC Turbo Ceph优化补丁
+├── ceph-14.2.8-ec_turbo_without_external_dependencies.patch# EC Turbo Ceph不依赖libkps_ec动态库适配补丁 
 └── README.md                                               # 介绍文档
 ```
 
